@@ -86,6 +86,24 @@ def _finish_video(timeline: Path, audio: Path, output: Path, duration: float, op
     run(command)
 
 
+def _prepare_uploaded_asset(source: Path, output: Path, duration: float, width: int, height: int) -> Path:
+    """Normalize a user-supplied image or clip for deterministic scene composition."""
+    info = ffprobe(source)
+    has_video = any(stream.get("codec_type") == "video" for stream in info.get("streams", []))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if has_video:
+        input_args = ["-stream_loop", "-1", "-i", str(source)]
+    else:
+        input_args = ["-loop", "1", "-i", str(source)]
+    run([
+        "ffmpeg", "-y", "-loglevel", "error", *input_args,
+        "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps=30,setsar=1",
+        "-t", f"{duration:.3f}", "-an", "-c:v", "libx264", "-preset", "fast",
+        "-pix_fmt", "yuv420p", str(output),
+    ])
+    return output
+
+
 def run_production(db, project, progress=lambda stage, fraction: None):
     options = ProductionOptions(**project.production_json)
     _automatic_music(options)
@@ -121,9 +139,12 @@ def run_production(db, project, progress=lambda stage, fraction: None):
         "scenes": [{"ordinal": s.ordinal, "start": s.start, "end": s.end, "type": s.type,
                     "visual_prompt": s.visual_prompt, "narration": (s.layout_json or {}).get("narration", "")}
                    for s in project.scenes]}, indent=2), encoding="utf-8")
-    progress("Generating supporting visuals", .22)
+    progress("Preparing supporting visuals", .22)
     # Reuses provider-source cache after an interruption. Demo cache is isolated from paid media.
-    generate_visual_assets(db, project, mock=demo)
+    # Uploaded creator assets take priority; the provider fills only scenes without a supplied asset.
+    visual_scene_count = sum(scene.type != "PRESENTER" for scene in project.scenes)
+    if not options.asset_paths or len(options.asset_paths) < visual_scene_count:
+        generate_visual_assets(db, project, mock=demo)
     visuals = {}
     for asset in db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "visual")
                             .order_by(Asset.created_at.desc())).all():
@@ -131,9 +152,21 @@ def run_production(db, project, progress=lambda stage, fraction: None):
             visuals[asset.scene_id] = Path(asset.path)
     width, height = dimensions(options.aspect_ratio, options.resolution)
     clips = []
+    uploaded_index = 0
     for index, scene in enumerate(project.scenes):
         progress(f"Producing scene {index + 1}/{len(project.scenes)}", .45 + .38 * index / len(project.scenes))
         presenter = None
+        uploaded_visual = None
+        if scene.type != "PRESENTER" and uploaded_index < len(options.asset_paths):
+            raw_asset = Path(options.asset_paths[uploaded_index])
+            uploaded_index += 1
+            uploaded_visual = _prepare_uploaded_asset(
+                raw_asset,
+                dirs["render"] / f"uploaded_asset_{uploaded_index:03}.mp4",
+                scene.end - scene.start,
+                width,
+                height,
+            )
         if scene.type in {"PRESENTER", "SPLIT", "PIP"}:
             with resource_limits.reserve("presenter"):
                 result = generate_presenter_for_scene(db, project, scene,
@@ -142,12 +175,13 @@ def run_production(db, project, progress=lambda stage, fraction: None):
         output = dirs["render"] / f"studio_scene_{scene.ordinal:04}.mp4"
         seconds = scene.end - scene.start
         with resource_limits.reserve("ffmpeg"):
+            visual_source = uploaded_visual or visuals.get(scene.id)
             if presenter:
-                compose_presenter_scene(scene.type, presenter, visuals.get(scene.id), output, seconds,
+                compose_presenter_scene(scene.type, presenter, visual_source, output, seconds,
                     layout={**(scene.layout_json or {}), "preset": "fast", "background_color": options.background_color},
                     width=width, height=height)
             else:
-                source = visuals.get(scene.id)
+                source = visual_source
                 if not source: raise ValueError(f"Missing visual for scene {scene.ordinal}")
                 run(["ffmpeg", "-y", "-loglevel", "error", "-stream_loop", "-1", "-i", str(source),
                      "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps=30,setsar=1",

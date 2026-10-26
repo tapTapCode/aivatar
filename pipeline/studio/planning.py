@@ -1,5 +1,6 @@
 """Deterministic, inspectable planning. No paid calls and no script rewriting."""
 import math
+from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 from typing import Literal
 
@@ -26,6 +27,8 @@ class ProductionOptions(BaseModel):
     music_mood: str = Field(default="calm documentary", min_length=2, max_length=120)
     transition_style: Literal["cut", "crossfade", "fade", "wipeleft", "slideright"] = "crossfade"
     scene_direction_mode: Literal["manual", "assisted"] = "assisted"
+    ugc_preset: Literal["standard", "creator_tutorial"] = "standard"
+    asset_paths: list[str] = Field(default_factory=list, max_length=12)
     mode: Literal["production", "demo"] = "production"
 
     @model_validator(mode="after")
@@ -34,6 +37,7 @@ class ProductionOptions(BaseModel):
         self.script = self.script.strip()
         if not self.name or not self.script:
             raise ValueError("A title and non-empty script are required")
+        self.asset_paths = [str(Path(path).resolve()) for path in self.asset_paths if str(path).strip()]
         if len(self.script.split()) / self.words_per_minute * 60 > 7200:
             raise ValueError("Split scripts longer than two hours into separate productions")
         if self.presenter_target > 0 and not self.avatar_id and self.mode != "demo":

@@ -38,6 +38,9 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
         blockers.append("Install FFmpeg and ffprobe on the machine running Aivatar.")
     if options.music_path and not Path(options.music_path).is_file():
         blockers.append("The selected music file is missing on the Aivatar machine.")
+    for asset_path in options.asset_paths:
+        if not Path(asset_path).is_file():
+            blockers.append(f"The supporting asset is missing: {Path(asset_path).name}")
     if options.mode == "demo":
         warnings.append("Demo renders use test patterns and a tone, not AI speech or realistic characters. No provider calls.")
     else:
@@ -63,7 +66,9 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
                     blockers.append("Upload a character reference image.")
             else:
                 blockers.append("Automatic production currently supports HeyGen or Higgsfield presenters.")
-        if any(s["type"] != "PRESENTER" for s in plan["scenes"]):
+        needs_generated_visuals = any(s["type"] != "PRESENTER" for s in plan["scenes"])
+        supplied_visuals = min(len(options.asset_paths), sum(s["type"] != "PRESENTER" for s in plan["scenes"]))
+        if needs_generated_visuals and supplied_visuals < sum(s["type"] != "PRESENTER" for s in plan["scenes"]):
             if settings.aivatar_image_provider == "fal_flux":
                 ready = bool(settings.fal_api_key)
             else:
@@ -188,8 +193,8 @@ async def upload(kind: str, request: Request):
     """Stream locally, validate the media, return a managed path. No third party transfer."""
     from uuid import uuid4
     from pipeline.render.ffmpeg import ffprobe
-    extensions = {"image": {".png", ".jpg", ".jpeg", ".webp"}, "music": {".mp3", ".wav", ".m4a"},
-                  "narration": {".mp3", ".wav", ".m4a"}}
+    extensions = {"image": {".png", ".jpg", ".jpeg", ".webp"}, "asset": {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".webm", ".mov"},
+                  "music": {".mp3", ".wav", ".m4a"}, "narration": {".mp3", ".wav", ".m4a"}}
     if kind not in extensions: raise HTTPException(422, "Unsupported upload kind")
     suffix = Path(request.headers.get("X-Filename", "")).suffix.lower()
     if suffix not in extensions[kind]: raise HTTPException(422, "Unsupported media extension")
@@ -204,7 +209,7 @@ async def upload(kind: str, request: Request):
                 if size > 100 * 1024 * 1024: raise HTTPException(413, "Media must be smaller than 100 MB")
                 handle.write(chunk)
         info = ffprobe(path)
-        expected = "video" if kind == "video" else ("audio" if kind in {"music", "narration"} else "image")
+        expected = "video" if kind == "video" or suffix in {".mp4", ".webm", ".mov"} else ("audio" if kind in {"music", "narration"} else "image")
         streams = [s for s in info.get("streams", []) if s.get("codec_type") == expected]
         if not streams or (kind == "image" and not all(s.get("width", 0) > 0 and s.get("height", 0) > 0 for s in streams)):
             raise ValueError("Wrong media type")

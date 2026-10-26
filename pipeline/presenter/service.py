@@ -101,6 +101,9 @@ def generate_presenter_for_scene(
                     project,
                     scene.end - scene.start,
                 )
+            character_settings = (avatar.settings_json if avatar else {}) or {}
+            motion_profile = character_settings.get("higgsfield_motion_prompt") or "Natural front-facing presenter speaking to camera with realistic blinking, subtle head movement, natural hair motion, and accurate lip synchronization."
+            scene_motion = scene.motion.replace("_", " ") if scene.motion else "subtle natural movement"
             result = provider.generate(
                 segment_path,
                 scene.end - scene.start,
@@ -113,8 +116,8 @@ def generate_presenter_for_scene(
                 resolution=project.resolution,
                 aspect_ratio=project.aspect_ratio,
                 title=f"{project.name} / scene {scene.ordinal}",
-                prompt=((avatar.settings_json if avatar else {}) or {}).get("higgsfield_motion_prompt") or "Natural front-facing presenter speaking to camera with realistic blinking, subtle head movement, natural hair motion, and accurate lip synchronization.",
-                model=((avatar.settings_json if avatar else {}) or {}).get("higgsfield_model"),
+                prompt=f"{motion_profile} Scene movement: {scene_motion}. Preserve the same face, hair, clothing, framing, and identity across scenes. Keep the mouth aligned to the supplied speech audio.",
+                model=character_settings.get("higgsfield_model"),
             )
             if estimated_cost is not None and result.estimated_cost_usd <= 0:
                 result.estimated_cost_usd = estimated_cost
