@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from pipeline.render.ffmpeg import run
+from pipeline.render.profile import DELIVERY_CRF, DELIVERY_PIXEL_FORMAT, DELIVERY_PRESET, conform_filter
 
 
 @dataclass(slots=True)
@@ -69,13 +70,13 @@ def apply_motion_graphic(
     width: int = 1920,
     height: int = 1080,
     fps: int = 30,
-    preset: str = "medium",
+    preset: str = DELIVERY_PRESET,
 ) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
-    vf = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps={fps},{graphic_filter(spec, width, height)}"
+    vf = f"{conform_filter(width, height, fps, fps)},{graphic_filter(spec, width, height)}"
     run([
         "ffmpeg", "-y", "-loglevel", "error", "-i", str(source), "-vf", vf,
         "-t", f"{duration:.3f}", "-an", "-c:v", "libx264", "-preset", preset,
-        "-crf", "20", "-pix_fmt", "yuv420p", str(output),
+        "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(output),
     ])
     return output

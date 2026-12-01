@@ -8,6 +8,7 @@ from pipeline.alignment.timestamps import align_script_heuristic, caption_segmen
 from pipeline.director.timeline import PlannedScene, serialize_timeline
 from pipeline.providers.mock import MockVoiceProvider
 from pipeline.render.ffmpeg import ffprobe, run, sha256, write_caption_segments
+from pipeline.render.profile import DELIVERY_CRF, DELIVERY_PIXEL_FORMAT, DELIVERY_PRESET, DELIVERY_SAMPLE_ASPECT_RATIO
 
 PALETTE = ["0x0b1220", "0x16213e", "0x243b55", "0x1f2937", "0x334155", "0x111827"]
 
@@ -45,15 +46,15 @@ def render_scene(scene: PlannedScene, output: Path, width: int = 1920, height: i
     return output
 
 
-def render_still_with_motion(image: Path, output: Path, duration: float, motion: str, width: int = 1920, height: int = 1080, fps: int = 30, preset: str = "medium") -> Path:
+def render_still_with_motion(image: Path, output: Path, duration: float, motion: str, width: int = 1920, height: int = 1080, fps: int = 30, preset: str = DELIVERY_PRESET) -> Path:
     from pipeline.render.motion import image_motion_filter
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    filter_chain = image_motion_filter(motion, width, height, fps, duration)
+    filter_chain = f"{image_motion_filter(motion, width, height, fps, duration)},setsar={DELIVERY_SAMPLE_ASPECT_RATIO}"
     run([
         "ffmpeg", "-y", "-loglevel", "error", "-loop", "1", "-i", str(image),
         "-vf", filter_chain, "-t", f"{duration:.3f}", "-an", "-c:v", "libx264",
-        "-preset", preset, "-crf", "20", "-pix_fmt", "yuv420p", str(output),
+        "-preset", preset, "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(output),
     ])
     return output
 

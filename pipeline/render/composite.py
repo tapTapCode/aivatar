@@ -4,10 +4,11 @@ from pathlib import Path
 from typing import Any
 
 from pipeline.render.ffmpeg import run
+from pipeline.render.profile import DELIVERY_CRF, DELIVERY_PIXEL_FORMAT, DELIVERY_PRESET, DELIVERY_SAMPLE_ASPECT_RATIO
 
 
 def _fit_filter(width: int, height: int) -> str:
-    return f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+    return f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height},setsar={DELIVERY_SAMPLE_ASPECT_RATIO}"
 
 
 def _rounded_alpha(radius: int) -> str:
@@ -32,13 +33,13 @@ def compose_full_presenter(
     width: int = 1920,
     height: int = 1080,
     fps: int = 30,
-    preset: str = "medium",
+    preset: str = DELIVERY_PRESET,
 ) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
     run([
         "ffmpeg", "-y", "-loglevel", "error", "-i", str(presenter),
         "-vf", f"{_fit_filter(width, height)},fps={fps}", "-t", f"{duration:.3f}", "-an",
-        "-c:v", "libx264", "-preset", preset, "-crf", "20", "-pix_fmt", "yuv420p", str(output),
+        "-c:v", "libx264", "-preset", preset, "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(output),
     ])
     return output
 
@@ -57,7 +58,7 @@ def compose_split(
     margin: int = 22,
     border: int = 3,
     corner_radius: int = 22,
-    preset: str = "medium",
+    preset: str = DELIVERY_PRESET,
 ) -> Path:
     if presenter_ratio not in {0.35, 0.40, 0.50}:
         raise ValueError("presenter_ratio must be one of 0.35, 0.40, 0.50")
@@ -85,7 +86,7 @@ def compose_split(
     run([
         "ffmpeg", "-y", "-loglevel", "error", "-i", str(presenter), "-i", str(visual),
         "-filter_complex", filter_complex, "-map", "[out]", "-t", f"{duration:.3f}", "-an",
-        "-c:v", "libx264", "-preset", preset, "-crf", "20", "-pix_fmt", "yuv420p", str(output),
+        "-c:v", "libx264", "-preset", preset, "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(output),
     ])
     return output
 
@@ -105,7 +106,7 @@ def compose_pip(
     border: int = 4,
     corner_radius: int = 30,
     shadow: int = 14,
-    preset: str = "medium",
+    preset: str = DELIVERY_PRESET,
 ) -> Path:
     if not 0.15 <= size <= 0.60:
         raise ValueError("PIP size must be between 0.15 and 0.60")
@@ -130,7 +131,7 @@ def compose_pip(
     run([
         "ffmpeg", "-y", "-loglevel", "error", "-i", str(presenter), "-i", str(visual),
         "-filter_complex", filter_complex, "-map", "[out]", "-t", f"{duration:.3f}", "-an",
-        "-c:v", "libx264", "-preset", preset, "-crf", "20", "-pix_fmt", "yuv420p", str(output),
+        "-c:v", "libx264", "-preset", preset, "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(output),
     ])
     return output
 
@@ -149,7 +150,7 @@ def compose_presenter_scene(
 ) -> Path:
     layout = layout or {}
     if scene_type == "PRESENTER":
-        return compose_full_presenter(presenter, output, duration, width=width, height=height, fps=fps, preset=str(layout.get("preset", "medium")))
+        return compose_full_presenter(presenter, output, duration, width=width, height=height, fps=fps, preset=str(layout.get("preset", DELIVERY_PRESET)))
     if visual is None:
         raise ValueError(f"{scene_type} requires a visual clip")
     if scene_type == "SPLIT":
@@ -166,7 +167,7 @@ def compose_presenter_scene(
             margin=int(layout.get("margin", 22)),
             border=int(layout.get("border", 3)),
             corner_radius=int(layout.get("corner_radius", 22)),
-            preset=str(layout.get("preset", "medium")),
+            preset=str(layout.get("preset", DELIVERY_PRESET)),
         )
     if scene_type == "PIP":
         return compose_pip(
@@ -183,6 +184,6 @@ def compose_presenter_scene(
             border=int(layout.get("border", 4)),
             corner_radius=int(layout.get("corner_radius", 30)),
             shadow=int(layout.get("shadow", 14)),
-            preset=str(layout.get("preset", "medium")),
+            preset=str(layout.get("preset", DELIVERY_PRESET)),
         )
     raise ValueError(f"Unsupported presenter scene type: {scene_type}")

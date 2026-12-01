@@ -18,6 +18,7 @@ from pipeline.providers.mock import MockImageProvider, MockVideoProvider
 from pipeline.providers.video import LTXProvider
 from pipeline.render.ffmpeg import run, sha256
 from pipeline.render.graph import project_dirs, render_still_with_motion
+from pipeline.render.profile import DELIVERY_FPS, DELIVERY_CRF, DELIVERY_PIXEL_FORMAT, DELIVERY_PRESET, conform_filter, fps_from_stream, source_dimensions
 from pipeline.queue.resources import resource_limits
 
 
@@ -25,7 +26,8 @@ def _cache() -> AssetCache:
     return AssetCache(settings.aivatar_workspace / "cache" / "assets")
 
 
-def _source_contract(scene: Scene, strategy: str) -> tuple[str, str, dict]:
+def _source_contract(scene: Scene, strategy: str, aspect_ratio: str, resolution: str) -> tuple[str, str, dict]:
+    width, height = source_dimensions(aspect_ratio, resolution)
     if strategy == "ltx_video":
         return (
             "video",
@@ -33,29 +35,29 @@ def _source_contract(scene: Scene, strategy: str) -> tuple[str, str, dict]:
             {
                 "checkpoint": settings.aivatar_ltx_checkpoint,
                 "duration": round(scene.end - scene.start, 3),
-                "width": 1280,
-                "height": 720,
-                "fps": 24,
+                "width": width,
+                "height": height,
+                "fps": DELIVERY_FPS,
                 "pipeline": settings.aivatar_ltx_pipeline,
             },
         )
     return (
         "image",
         settings.fal_model if settings.aivatar_image_provider == "fal_flux" else settings.aivatar_flux_model,
-        {"width": 1280, "height": 720, "steps": 4, "guidance_scale": 1.0},
+        {"width": width, "height": height, "steps": 4, "guidance_scale": 4.0},
     )
 
 
-def _expected_key(scene: Scene, strategy: str) -> str:
-    kind, model, params = _source_contract(scene, strategy)
+def _expected_key(scene: Scene, strategy: str, aspect_ratio: str, resolution: str) -> str:
+    kind, model, params = _source_contract(scene, strategy, aspect_ratio, resolution)
     provider = "ltx_2_3" if kind == "video" else settings.aivatar_image_provider
     return cache_key(kind=kind, provider=provider, model=model, prompt=scene.visual_prompt, parameters=params)
 
 
-def _cache_hit_for_scene(scene: Scene) -> tuple[str, str] | None:
+def _cache_hit_for_scene(scene: Scene, aspect_ratio: str, resolution: str) -> tuple[str, str] | None:
     cache = _cache()
     for strategy in ("ltx_video", "flux_motion"):
-        key = _expected_key(scene, strategy)
+        key = _expected_key(scene, strategy, aspect_ratio, resolution)
         hit = cache.peek(key)
         if hit:
             return key, strategy
@@ -71,11 +73,14 @@ def plan_visual_assets(db: Session, project: Project, *, max_ltx_scenes: int | N
     ]
     cached_ordinals: set[int] = set()
     cache_matches: dict[int, tuple[str, str]] = {}
+    options = project.production_json or {}
+    aspect_ratio = str(options.get("aspect_ratio", "16:9"))
+    resolution = str(options.get("resolution", "1080p"))
     if settings.aivatar_asset_cache_enabled:
         for scene in project.scenes:
             if scene.type == "PRESENTER":
                 continue
-            match = _cache_hit_for_scene(scene)
+            match = _cache_hit_for_scene(scene, aspect_ratio, resolution)
             if match:
                 cached_ordinals.add(scene.ordinal)
                 cache_matches[scene.ordinal] = match
@@ -148,24 +153,26 @@ def _record_cache_hit(db: Session, key: str) -> None:
         row.last_used_at = datetime.now(timezone.utc)
 
 
-def _normalize_video(source: Path, output: Path, duration: float) -> Path:
+def _normalize_video(source: Path, output: Path, duration: float, width: int, height: int) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
+    info = ffprobe(source)
+    video = next((stream for stream in info.get("streams", []) if stream.get("codec_type") == "video"), {})
     run([
         "ffmpeg", "-y", "-loglevel", "error", "-i", str(source),
-        "-vf", "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,fps=30",
-        "-t", f"{duration:.3f}", "-an", "-c:v", "libx264", "-preset", "medium",
-        "-crf", "20", "-pix_fmt", "yuv420p", str(output),
+        "-vf", conform_filter(width, height, fps_from_stream(video)),
+        "-t", f"{duration:.3f}", "-an", "-c:v", "libx264", "-preset", DELIVERY_PRESET,
+        "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, "-movflags", "+faststart", str(output),
     ])
     return output
 
 
-def _render_source(scene: Scene, source: Path, source_kind: str, output: Path) -> Path:
+def _render_source(scene: Scene, source: Path, source_kind: str, output: Path, width: int, height: int) -> Path:
     duration = scene.end - scene.start
     base = output.with_name(output.stem + "_base.mp4")
     if source_kind == "video":
-        _normalize_video(source, base, duration)
+        _normalize_video(source, base, duration, width, height)
     else:
-        render_still_with_motion(source, base, duration, scene.motion or "subtle_zoom")
+        render_still_with_motion(source, base, duration, scene.motion or "subtle_zoom", width, height, DELIVERY_FPS, DELIVERY_PRESET)
     if scene.graphic_template:
         title = scene.visual_prompt.strip()[:72] or f"Scene {scene.ordinal}"
         subtitle = "Aivatar motion graphic"
@@ -174,7 +181,7 @@ def _render_source(scene: Scene, source: Path, source_kind: str, output: Path) -
             output,
             duration,
             MotionGraphicSpec(scene.graphic_template, title, subtitle),
-            preset="ultrafast" if settings.aivatar_env == "test" else "medium",
+            preset="ultrafast" if settings.aivatar_env == "test" else DELIVERY_PRESET,
         )
         return output
     if output.exists():
@@ -189,6 +196,10 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
     if any(not scene.asset_strategy for scene in project.scenes):
         plan_visual_assets(db, project)
     dirs = project_dirs(settings.aivatar_workspace, project.id)
+    options = project.production_json or {}
+    aspect_ratio = str(options.get("aspect_ratio", "16:9"))
+    resolution = str(options.get("resolution", "1080p"))
+    width, height = source_dimensions(aspect_ratio, resolution)
     cache = _cache()
     results: list[dict] = []
 
@@ -204,9 +215,9 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
             strategy = scene.asset_strategy
             cached_strategy = (scene.layout_json or {}).get("cached_strategy") if strategy == "cache" else None
             generation_strategy = cached_strategy or strategy
-            source_kind, model, params = _source_contract(scene, generation_strategy)
+            source_kind, model, params = _source_contract(scene, generation_strategy, aspect_ratio, resolution)
             provider_name = "ltx_2_3" if source_kind == "video" else settings.aivatar_image_provider
-            key = (scene.layout_json or {}).get("cache_key") if strategy == "cache" else _expected_key(scene, generation_strategy)
+            key = (scene.layout_json or {}).get("cache_key") if strategy == "cache" else _expected_key(scene, generation_strategy, aspect_ratio, resolution)
             key = str(key)
             source_ext = ".mp4" if source_kind == "video" else ".png"
             local_source = dirs["cache"] / f"source_scene_{scene.ordinal:03}{source_ext}"
@@ -227,9 +238,9 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
                             dirs["videos"] / f"scene_{scene.ordinal:03}",
                             project_id=project.id,
                             scene_id=scene.id,
-                            width=1280,
-                            height=720,
-                            fps=24,
+                            width=width,
+                            height=height,
+                            fps=DELIVERY_FPS,
                         )
                 else:
                     provider = MockImageProvider() if mock else image_provider(settings.aivatar_image_provider)
@@ -246,8 +257,8 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
                             dirs["images"] / f"scene_{scene.ordinal:03}",
                             project_id=project.id,
                             scene_id=scene.id,
-                            width=1280,
-                            height=720,
+                            width=width,
+                            height=height,
                         )
                 source_provider = provider_result.provider
                 local_source.parent.mkdir(parents=True, exist_ok=True)
@@ -268,7 +279,7 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
 
             visual = dirs["videos"] / f"visual_scene_{scene.ordinal:03}.mp4"
             with resource_limits.reserve("ffmpeg"):
-                _render_source(scene, local_source, source_kind, visual)
+                _render_source(scene, local_source, source_kind, visual, width, height)
             checksum = sha256(visual)
             db.add(Asset(
                 project_id=project.id,

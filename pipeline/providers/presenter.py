@@ -531,10 +531,12 @@ class ManualPresenterImportProvider(PresenterProvider):
         output_dir.mkdir(parents=True, exist_ok=True)
         out = output_dir / f"presenter_{kwargs.get('scene_id', 'manual')}.mp4"
         # Normalize to a silent H.264 clip. The authoritative master narration is mixed later.
+        from pipeline.render.profile import DELIVERY_CRF, DELIVERY_PIXEL_FORMAT, DELIVERY_PRESET, conform_filter, dimensions
+        width, height = dimensions(str(kwargs.get("aspect_ratio", "16:9")), str(kwargs.get("resolution", "1080p")))
         run([
             "ffmpeg", "-y", "-loglevel", "error", "-i", str(source),
-            "-t", f"{duration:.3f}", "-an", "-c:v", "libx264", "-preset", "medium",
-            "-crf", "20", "-pix_fmt", "yuv420p", str(out),
+            "-vf", conform_filter(width, height), "-t", f"{duration:.3f}", "-an", "-c:v", "libx264", "-preset", DELIVERY_PRESET,
+            "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(out),
         ])
         actual = float(ffprobe(out)["format"]["duration"])
         return ProviderResult(out, actual, self.name, metadata={"source_path": str(source)})

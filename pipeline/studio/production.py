@@ -12,13 +12,8 @@ from pipeline.presenter.service import generate_presenter_for_scene
 from pipeline.render.composite import compose_presenter_scene
 from pipeline.render.ffmpeg import run, ffprobe
 from pipeline.render.graph import project_dirs
+from pipeline.render.profile import DELIVERY_CRF, DELIVERY_FPS, DELIVERY_PIXEL_FORMAT, DELIVERY_PRESET, DELIVERY_SAMPLE_ASPECT_RATIO, conform_filter, dimensions
 from pipeline.queue.resources import resource_limits
-
-
-def dimensions(aspect: str, resolution: str) -> tuple[int, int]:
-    # Use even dimensions for H.264 yuv420p output.
-    return {"1080p": {"16:9": (1920,1080), "9:16": (1080,1920), "1:1": (1080,1080), "4:5": (1080,1350)},
-            "720p": {"16:9": (1280,720), "9:16": (720,1280), "1:1": (720,720), "4:5": (720,900)}}[resolution][aspect]
 
 
 def latest_asset(db, project_id, kind):
@@ -59,7 +54,7 @@ def _assemble_timeline(clips: list[Path], timeline: Path, style: str) -> None:
     # xfade overlaps clips; clone the final frame for the overlap budget so narration and
     # video retain the same total duration.
     filters.append(f"{current}tpad=stop_mode=clone:stop_duration={duration * (len(clips) - 1):.3f}[vfinal]")
-    command += ["-filter_complex", ";".join(filters), "-map", "[vfinal]", "-an", "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", str(timeline)]
+    command += ["-filter_complex", ";".join(filters), "-map", "[vfinal]", "-an", "-c:v", "libx264", "-preset", DELIVERY_PRESET, "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(timeline)]
     run(command)
 
 
@@ -79,7 +74,7 @@ def _finish_video(timeline: Path, audio: Path, output: Path, duration: float, op
         escaped = str(captions.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "'\\''")
         filters.append(f"subtitles=filename='{escaped}':force_style='FontName=DejaVu Sans,FontSize={options.caption_size},Outline=2,Shadow=0,MarginV=32,MarginL=32,MarginR=32,Alignment=2'")
     if filters:
-        command += ["-vf", ",".join(filters), "-c:v", "libx264", "-preset", "fast", "-crf", "20"]
+        command += ["-vf", ",".join(filters), "-c:v", "libx264", "-preset", DELIVERY_PRESET, "-crf", str(DELIVERY_CRF)]
     else:
         command += ["-c:v", "copy"]
     command += ["-c:a", "aac", "-b:a", "192k", "-t", str(duration), "-movflags", "+faststart", str(output)]
@@ -97,9 +92,9 @@ def _prepare_uploaded_asset(source: Path, output: Path, duration: float, width: 
         input_args = ["-loop", "1", "-i", str(source)]
     run([
         "ffmpeg", "-y", "-loglevel", "error", *input_args,
-        "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps=30,setsar=1",
-        "-t", f"{duration:.3f}", "-an", "-c:v", "libx264", "-preset", "fast",
-        "-pix_fmt", "yuv420p", str(output),
+        "-vf", conform_filter(width, height),
+        "-t", f"{duration:.3f}", "-an", "-c:v", "libx264", "-preset", DELIVERY_PRESET, "-crf", str(DELIVERY_CRF),
+        "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(output),
     ])
     return output
 
@@ -178,18 +173,18 @@ def run_production(db, project, progress=lambda stage, fraction: None):
             visual_source = uploaded_visual or visuals.get(scene.id)
             if presenter:
                 compose_presenter_scene(scene.type, presenter, visual_source, output, seconds,
-                    layout={**(scene.layout_json or {}), "preset": "fast", "background_color": options.background_color},
-                    width=width, height=height)
+                    layout={**(scene.layout_json or {}), "preset": DELIVERY_PRESET, "background_color": options.background_color},
+                    width=width, height=height, fps=DELIVERY_FPS)
             else:
                 source = visual_source
                 if not source: raise ValueError(f"Missing visual for scene {scene.ordinal}")
                 run(["ffmpeg", "-y", "-loglevel", "error", "-stream_loop", "-1", "-i", str(source),
-                     "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps=30,setsar=1",
-                     "-t", f"{seconds:.3f}", "-an", "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", str(output)])
+                     "-vf", conform_filter(width, height),
+                     "-t", f"{seconds:.3f}", "-an", "-c:v", "libx264", "-preset", DELIVERY_PRESET, "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(output)])
             # Normalize timebase and SAR for reliable concatenation across providers/layouts.
             normalized = output.with_name(output.stem + "_normalized.mp4")
-            run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(output), "-vf", "setsar=1,fps=30,tpad=stop_mode=clone:stop_duration=1",
-                 "-t", f"{seconds:.3f}", "-an", "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-video_track_timescale", "15360", str(normalized)])
+            run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(output), "-vf", f"setsar={DELIVERY_SAMPLE_ASPECT_RATIO},fps={DELIVERY_FPS},tpad=stop_mode=clone:stop_duration=1",
+                 "-t", f"{seconds:.3f}", "-an", "-c:v", "libx264", "-preset", DELIVERY_PRESET, "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, "-video_track_timescale", "15360", str(normalized)])
         scene.render_path = str(normalized)
         db.commit()
         clips.append(normalized)
@@ -216,7 +211,7 @@ def run_production(db, project, progress=lambda stage, fraction: None):
     project.state = "COMPLETED"; project.final_duration = actual_duration; project.error = None
     project.actual_cost_usd = sum(c.actual_cost_usd for c in db.scalars(select(CostEntry).where(CostEntry.project_id == project.id)).all())
     db.add(RenderHistory(project_id=project.id, output_path=str(final.resolve()), duration=actual_duration,
-        width=width, height=height, fps=30, qc_json={"mode": options.mode, "audio": True, "captions": options.captions,
+        width=width, height=height, fps=DELIVERY_FPS, qc_json={"mode": options.mode, "audio": True, "captions": options.captions,
         "music": bool(options.music_path), "timestamp_source": "provider timestamps when available, otherwise heuristic"}))
     db.commit()
     return {"final": str(final), "duration": actual_duration, "mode": options.mode}
