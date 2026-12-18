@@ -88,6 +88,45 @@ def test_credit_reset_and_monthly_first(studio, monkeypatch):
     }).status_code == 422
 
 
+def test_studio_asset_rights_lists_draft_inputs_and_persists_edits(studio, tmp_path, monkeypatch):
+    client, engine, channel = studio
+    monkeypatch.setattr(settings, "aivatar_auth_mode", "local")
+    inputs = {
+        "asset_paths": [str(tmp_path / "forest.mp4")],
+        "music_path": str(tmp_path / "track.wav"),
+        "narration_path": str(tmp_path / "voice.wav"),
+    }
+    draft = {"channel_id": channel["id"], "name": "Forest", "script": "An original wildlife story.",
+             "mode": "demo", "presenter_target": 0}
+    project_id = client.post("/studio/productions", json={**draft, **inputs}).json()["project"]["id"]
+    other_id = client.post("/studio/productions", json=draft).json()["project"]["id"]
+    with Session(engine) as db:
+        db.add(Asset(project_id=project_id, kind="visual", provider="mock_image", path="/media/scene.png"))
+        db.commit()
+
+    base = "/studio/commercial/productions"
+    url = f"{base}/{project_id}/assets"
+    assets = client.get(url).json()
+    assert [asset["kind"] for asset in assets] == ["supporting_media", "music", "narration", "visual"]
+    assert all(asset["rights_json"] == {} for asset in assets)
+    asset_id = assets[0]["id"]
+    rights_url = f"{url}/{asset_id}/rights"
+    invalid = {"source": "Creator's camera", "status": "approved", "license": " "}
+    assert client.patch(rights_url, json=invalid).status_code == 422
+    assert client.get(url).json() == assets
+
+    rights = {"source": "Creator's camera", "status": "restricted",
+              "license": "Written permission", "restrictions": "This episode only"}
+    assert client.patch(f"{base}/{other_id}/assets/{asset_id}/rights", json=rights).status_code == 404
+    assert client.patch(rights_url, json=rights).json() == {"id": asset_id, "rights_json": rights}
+    assert client.get(url).json()[0]["rights_json"] == rights
+    revised = {**rights, "status": "approved", "restrictions": ""}
+    assert client.patch(rights_url, json=revised).status_code == 200
+    with Session(engine) as db:
+        assert db.get(Asset, asset_id).rights_json == revised
+        assert len(db.scalars(select(Asset).where(Asset.project_id == project_id)).all()) == 2
+
+
 def test_saved_voice_and_cross_channel_validation(studio):
     client, engine, channel = studio
     avatar = client.post('/avatars',json={'channel_id':channel['id'],'name':'Host','voice_id':'specific-voice'}).json()

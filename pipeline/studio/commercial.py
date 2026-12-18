@@ -6,13 +6,13 @@ environment variables; no payment or invitation is sent by merely opening Channe
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
-from uuid import uuid4
+from typing import Annotated, Literal
+from uuid import NAMESPACE_URL, uuid4, uuid5
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 from pipeline.core.config import settings
 from pipeline.models.entities import Asset, Project, WorkspaceAccount, WorkspaceMember, WorkspaceSubscription
@@ -122,10 +122,64 @@ def spend_credits(payload: CreditConsume, db: Session = Depends(get_db)):
 
 
 class AssetRights(BaseModel):
-    source: str = Field(min_length=1, max_length=2000)
+    source: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
     status: Literal["unverified", "approved", "restricted", "rejected"]
     license: str = Field(default="", max_length=2000)
     restrictions: str = Field(default="", max_length=2000)
+
+def _production_assets(project: Project) -> dict[str, Asset]:
+    tracked = {asset.id: asset for asset in project.assets}
+    assets = {}
+    options = project.production_json or {}
+    sources = [
+        ("supporting_media", path) for path in (options.get("asset_paths") or [])
+    ] + [("music", options.get("music_path")), ("narration", options.get("narration_path"))]
+    for kind, path in sources:
+        if not path:
+            continue
+        asset_id = str(uuid5(NAMESPACE_URL, f"aivatar:production:{project.id}:{kind}:{path}"))
+        if asset_id in assets:
+            continue
+        # Draft attachments already live in production options. Give each one a
+        # stable ID and persist its Asset row only when the creator saves rights.
+        assets[asset_id] = tracked.pop(asset_id, None) or Asset(
+            id=asset_id, project_id=project.id, kind=kind, provider="studio_input", path=path,
+        )
+    assets.update(tracked)
+    return assets
+
+
+@router.get("/productions/{project_id}/assets", dependencies=[Depends(require_local_commercial)])
+def production_assets(project_id: str, db: Session = Depends(get_db)):
+    project = db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(404, "Production not found")
+    return [
+        {"id": asset.id, "name": Path(asset.path).name, "kind": asset.kind,
+         "rights_json": asset.rights_json or {}}
+        for asset in _production_assets(project).values()
+    ]
+
+
+@router.patch("/productions/{project_id}/assets/{asset_id}/rights", dependencies=[Depends(require_local_commercial)])
+def update_production_asset_rights(project_id: str, asset_id: str, payload: AssetRights,
+                                   db: Session = Depends(get_db)):
+    # Serialize edits so simultaneous first saves of the same draft input reuse its row.
+    db.execute(update(Project).where(Project.id == project_id).values(name=Project.name))
+    project = db.get(Project, project_id)
+    asset = _production_assets(project).get(asset_id) if project is not None else None
+    if asset is None:
+        raise HTTPException(404, "Asset not found in this production")
+    db.add(asset)
+    return _save_rights(asset, payload, db)
+
+
+def _save_rights(asset: Asset, payload: AssetRights, db: Session) -> dict:
+    if payload.status in {"approved", "restricted"} and not payload.license.strip():
+        raise HTTPException(422, "Record the license or permission before approving an asset.")
+    asset.rights_json = payload.model_dump()
+    db.commit()
+    return {"id": asset.id, "rights_json": asset.rights_json}
 
 
 @router.patch("/assets/{asset_id}/rights", dependencies=[Depends(require_local_commercial)])
@@ -133,11 +187,7 @@ def update_asset_rights(asset_id: str, payload: AssetRights, db: Session = Depen
     asset = db.get(Asset, asset_id)
     if asset is None:
         raise HTTPException(404, "Asset not found")
-    if payload.status in {"approved", "restricted"} and not payload.license.strip():
-        raise HTTPException(422, "Record the license or permission before approving an asset.")
-    asset.rights_json = payload.model_dump()
-    db.commit()
-    return {"id": asset_id, "rights_json": asset.rights_json}
+    return _save_rights(asset, payload, db)
 
 
 class PreviewRequest(BaseModel):

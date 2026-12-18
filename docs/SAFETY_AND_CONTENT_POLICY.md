@@ -10,3 +10,5 @@ Before a production is approved, identify sensitive claims, real people, and thi
 Review the script and assets before approving generation, then inspect the final narration, captions, visuals, and disclosures before delivery. Hold unresolved issues for a human decision. Studio production preflight checks character consent. The broader editorial and rights review is a manual approval step.
 
 For characters saved before separate consent fields were introduced, reopen the character and confirm each permission before the next applicable Studio render.
+
+In Studio, open **Productions → Asset rights** on a saved draft or render to record the source, rights status, license or permission, and use restrictions for each asset. This includes supporting media, selected music, and imported narration attached to the draft.
