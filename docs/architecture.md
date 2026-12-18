@@ -17,3 +17,7 @@ Presenter and voice systems are adapters. HeyGen is the current primary presente
 Presenter clips are generated from exact slices of the authoritative master narration. `PRESENTER`, `SPLIT`, and `PIP` scenes all consume the same `PresenterProvider` interface. HeyGen-specific API versioning remains inside the adapter; local FFmpeg composition never depends on which presenter provider produced the clip.
 
 For final assembly, presenter clip audio is discarded. The project-level master narration is always the final speech track.
+
+## Product foundation
+
+See the [Aivatar product brief](PRODUCT_BRIEF.md) for the editorial scope, reference-study rules, safety policy, and credit model.

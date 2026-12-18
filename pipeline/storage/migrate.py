@@ -1,9 +1,11 @@
 from sqlalchemy import inspect, text
+from sqlalchemy.schema import CreateColumn
 
 from pipeline.models import entities  # noqa: F401
 from pipeline.storage.db import Base, engine
+from pipeline.storage.product_schema import product_columns
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def _add_column(conn, table: str, existing: set[str], name: str, ddl: str) -> None:
@@ -53,6 +55,13 @@ def migrate() -> None:
         Base.metadata.tables["workspace_members"].create(bind=conn, checkfirst=True)
         Base.metadata.tables["credit_ledger"].create(bind=conn, checkfirst=True)
         Base.metadata.tables["workspace_subscriptions"].create(bind=conn, checkfirst=True)
+
+        for table, additions in product_columns().items():
+            existing = {column["name"] for column in inspector.get_columns(table)}
+            for column in additions:
+                if column.name not in existing:
+                    definition = CreateColumn(column).compile(dialect=conn.dialect)
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {definition}"))
 
         conn.execute(text("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)"))
         row = conn.execute(text("SELECT version FROM schema_version LIMIT 1")).fetchone()

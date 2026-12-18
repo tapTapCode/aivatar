@@ -13,6 +13,7 @@ from pipeline.core.config import settings
 from pipeline.models.entities import Channel, Avatar, Project, Job, RenderHistory, CostEntry
 from pipeline.storage.db import get_db
 from pipeline.models.schemas import AvatarCreate
+from pipeline.product import ConsentStatus, Niche, ProductionMode, profile_catalog
 from pipeline.studio.planning import ProductionOptions, build_plan
 from pipeline.studio.commercial import router as commercial_router, commercial_status
 
@@ -49,12 +50,15 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
                 blockers.append("The narration file is missing.")
         else:
             voice = avatar.voice_provider if avatar else (channel.settings_json or {}).get("voice_provider", "ai33")
+            if avatar and avatar.voice_consent_status != ConsentStatus.CONFIRMED:
+                blockers.append("Confirm permission to use this character's voice before generating narration.")
             voice_ready = {"ai33": bool(settings.ai33_api_key and settings.ai33_api_base_url),
                            "69labs": bool(settings.sixty_nine_labs_api_key and settings.sixty_nine_labs_api_base_url)}
             if not voice_ready.get(voice):
                 blockers.append(f"Configure {voice} speech credentials and endpoint, or upload narration.")
         if plan["presenter_seconds"] > 0 and avatar:
-            if not (avatar.settings_json or {}).get("consent_confirmed"):
+            if (avatar.likeness_consent_status != ConsentStatus.CONFIRMED
+                    or avatar.voice_consent_status != ConsentStatus.CONFIRMED):
                 blockers.append("Save the character with permission to use its likeness and voice confirmed.")
             if avatar.presenter_provider == "authorized_heygen":
                 if not settings.heygen_api_key or not avatar.provider_avatar_id:
@@ -91,7 +95,8 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
 def workspace(db: Session = Depends(get_db)):
     projects = list(db.scalars(select(Project).order_by(Project.created_at.desc())).all())
     commercial = commercial_status(db)
-    return {"channels": [row(c) for c in db.scalars(select(Channel).order_by(Channel.created_at)).all()],
+    return {"production_profiles": profile_catalog(),
+            "channels": [row(c) for c in db.scalars(select(Channel).order_by(Channel.created_at)).all()],
             "characters": [row(a) for a in db.scalars(select(Avatar).order_by(Avatar.created_at)).all()],
             "projects": [row(p) for p in projects],
             "jobs": [row(j) for j in db.scalars(select(Job).order_by(Job.created_at.desc()).limit(100)).all()],
@@ -171,7 +176,9 @@ def download(project_id: str, kind: str, db: Session = Depends(get_db)):
 
 
 class ProfileUpdate(BaseModel):
-    name: str = Field(min_length=1, max_length=160)
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    production_mode: ProductionMode | None = None
+    niche: Niche | None = None
     settings_json: dict = Field(default_factory=dict)
 
 
@@ -179,8 +186,13 @@ class ProfileUpdate(BaseModel):
 def update_channel(channel_id: str, payload: ProfileUpdate, db: Session = Depends(get_db)):
     c = db.get(Channel, channel_id)
     if not c: raise HTTPException(404, "Channel not found")
-    c.name = payload.name.strip()
-    if not c.name: raise HTTPException(422, "Channel name is required")
+    if payload.name is not None:
+        c.name = payload.name.strip()
+        if not c.name: raise HTTPException(422, "Channel name is required")
+    if payload.production_mode is not None:
+        c.production_mode = payload.production_mode
+    if payload.niche is not None:
+        c.niche = payload.niche
     c.settings_json = {**(c.settings_json or {}), **payload.settings_json}
     try: db.commit()
     except Exception as exc:
@@ -229,7 +241,7 @@ def update_character(character_id: str, payload: AvatarCreate, db: Session = Dep
     project_ids = select(Project.id).where(Project.avatar_id == avatar.id)
     if db.scalars(select(Job).where(Job.project_id.in_(project_ids), Job.state.in_(["QUEUED", "RUNNING"]))).first():
         raise HTTPException(409, "Wait until this character's running productions finish before editing it")
-    for key, value in payload.model_dump().items(): setattr(avatar, key, value)
+    for key, value in payload.model_dump(exclude_unset=True).items(): setattr(avatar, key, value)
     db.commit(); db.refresh(avatar)
     return row(avatar)
 

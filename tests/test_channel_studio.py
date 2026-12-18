@@ -1,4 +1,5 @@
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
@@ -6,7 +7,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from pipeline.api.main import app
 from pipeline.core.config import settings
-from pipeline.models.entities import Channel, Avatar, Project, Job, Asset
+from pipeline.models.entities import Channel, Avatar, Project, Job, Asset, CreditLedger
 from pipeline.storage.db import Base, get_db
 from pipeline.studio.planning import ProductionOptions, build_plan
 from pipeline.studio.production import run_production
@@ -39,6 +40,52 @@ def test_script_preserved_and_distributed():
     assert abs(plan['scenes'][-1]['end'] - 600/145*60) < .01
     assert any(s['type'] == 'PRESENTER' for s in plan['scenes'][-2:])
     assert all(a['end'] == b['start'] for a,b in zip(plan['scenes'],plan['scenes'][1:]))
+
+
+def test_profiles_and_separate_consent(studio):
+    client, _, channel = studio
+    assert "wildlife_nature" in client.get("/production-profiles").json()["niches"]
+    response = client.patch(f"/studio/channels/{channel['id']}", json={
+        "niche": "wildlife_nature", "production_mode": "faceless_broll",
+    })
+    assert response.json()["niche"] == "wildlife_nature"
+    assert response.json()["production_mode"] == "faceless_broll"
+    assert client.post("/channels", json={"name": "Invalid", "niche": "unsupported"}).status_code == 422
+    avatar = client.post("/avatars", json={
+        "channel_id": channel["id"], "name": "Host", "likeness_consent_status": "confirmed",
+    }).json()
+    assert avatar["likeness_consent_status"] == "confirmed"
+    assert avatar["voice_consent_status"] == "pending"
+    plan = client.post("/studio/plan", json={
+        "channel_id": channel["id"], "avatar_id": avatar["id"], "name": "Video",
+        "script": "An original wildlife story.", "presenter_target": 0,
+    }).json()
+    assert any("character's voice" in blocker for blocker in plan["blockers"])
+
+
+def test_credit_reset_and_monthly_first(studio, monkeypatch):
+    client, engine, _ = studio
+    monkeypatch.setattr(settings, "aivatar_auth_mode", "local")
+    monkeypatch.setattr(settings, "aivatar_default_credits", 0)
+    base = "/studio/commercial/credits"
+    reset = datetime.now(timezone.utc) + timedelta(days=10)
+    for bucket, amount, expires in [("monthly", 5, reset.isoformat()), ("pack", 10, None)]:
+        assert client.post(f"{base}/grants", json={
+            "bucket": bucket, "amount": amount, "expires_at": expires, "reason": "Test",
+        }).status_code == 200
+    result = client.post(f"{base}/consume", json={"amount": 3, "reason": "Test"}).json()
+    assert result == {"monthly": 2, "pack": 10, "total": 12}
+    with Session(engine) as db:
+        monthly = db.scalars(select(CreditLedger).where(
+            CreditLedger.bucket == "monthly", CreditLedger.entry_type == "grant",
+        )).one()
+        monthly.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+    assert client.post(f"{base}/consume", json={"amount": 11, "reason": "Test"}).status_code == 409
+    assert client.get(base).json() == {"monthly": 0, "pack": 10, "total": 10}
+    assert client.post(f"{base}/grants", json={
+        "bucket": "pack", "amount": 1, "expires_at": reset.isoformat(), "reason": "Test",
+    }).status_code == 422
 
 
 def test_saved_voice_and_cross_channel_validation(studio):

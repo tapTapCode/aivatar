@@ -20,6 +20,7 @@ from pipeline.production.locks import acquire_project_lock, release_project_lock
 from pipeline.production.storage import cleanup_project_intermediates, prune_asset_cache, workspace_usage
 from pipeline.activation.readiness import activation_status
 from pipeline.reference.profiles import get_reference_profile, list_reference_profiles
+from pipeline.product import profile_catalog
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -113,9 +114,14 @@ def infrastructure():
         },
     }
 
+@app.get("/production-profiles")
+def production_profiles():
+    return profile_catalog()
+
+
 @app.post("/channels")
 def create_channel(payload: ChannelCreate, db: Session=Depends(get_db)):
-    c=Channel(name=payload.name, style_preset=payload.style_preset, settings_json=payload.settings_json); db.add(c)
+    c=Channel(**payload.model_dump()); db.add(c)
     try: db.commit()
     except Exception as exc: db.rollback(); raise HTTPException(409,"Channel name already exists") from exc
     db.refresh(c); return obj(c)

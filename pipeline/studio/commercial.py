@@ -3,18 +3,22 @@
 The local account is intentionally single-user. Stripe and external auth are opt-in through
 environment variables; no payment or invitation is sent by merely opening Channel Studio.
 """
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from pipeline.core.config import settings
-from pipeline.models.entities import CreditLedger, WorkspaceAccount, WorkspaceMember, WorkspaceSubscription
+from pipeline.models.entities import Asset, Project, WorkspaceAccount, WorkspaceMember, WorkspaceSubscription
 from pipeline.storage.db import get_db
 from pipeline.providers.registry import voice_provider
+from pipeline.studio.credits import bucket_balances, consume_credits, grant_credits
 
 router = APIRouter(prefix="/commercial", tags=["Commercial controls"])
 
@@ -27,8 +31,9 @@ def ensure_workspace(db: Session) -> WorkspaceAccount:
     db.add(account)
     db.flush()
     db.add(WorkspaceMember(workspace_id=account.id, email=account.owner_email, role="owner"))
-    db.add(CreditLedger(workspace_id=account.id, delta=settings.aivatar_default_credits,
-                        reason="local development allowance", provider="local"))
+    if settings.aivatar_default_credits > 0 and settings.aivatar_auth_mode == "local":
+        grant_credits(db, account.id, Decimal(str(settings.aivatar_default_credits)),
+                      "pack", "local development allowance")
     db.add(WorkspaceSubscription(workspace_id=account.id, plan="free", status="inactive"))
     db.commit()
     db.refresh(account)
@@ -40,12 +45,12 @@ def commercial_status(db: Session) -> dict:
     members = db.scalars(select(WorkspaceMember).where(WorkspaceMember.workspace_id == account.id)
                          .order_by(WorkspaceMember.created_at)).all()
     subscription = db.scalars(select(WorkspaceSubscription).where(WorkspaceSubscription.workspace_id == account.id)).first()
-    credits = db.scalar(select(func.coalesce(func.sum(CreditLedger.delta), 0.0))
-                         .where(CreditLedger.workspace_id == account.id)) or 0.0
+    credits = bucket_balances(db, account.id)
     return {
         "workspace": {"id": account.id, "name": account.name, "owner_email": account.owner_email},
         "members": [{"id": m.id, "email": m.email, "role": m.role} for m in members],
-        "credits": round(float(credits), 3),
+        "credits": credits["total"],
+        "credit_buckets": credits,
         "subscription": {"plan": subscription.plan, "status": subscription.status} if subscription else None,
         "features": {
             "voice_preview": True,
@@ -65,6 +70,74 @@ def commercial_status(db: Session) -> dict:
 @router.get("/status")
 def status(db: Session = Depends(get_db)):
     return commercial_status(db)
+
+
+def require_local_commercial():
+    if settings.aivatar_auth_mode != "local":
+        raise HTTPException(403, "This control is available only in local Studio.")
+
+
+class CreditChange(BaseModel):
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=3)
+    reason: str = Field(min_length=1, max_length=160)
+
+
+class CreditGrant(CreditChange):
+    bucket: Literal["monthly", "pack"]
+    expires_at: datetime | None = None
+
+
+class CreditConsume(CreditChange):
+    project_id: str | None = None
+
+
+@router.get("/credits", dependencies=[Depends(require_local_commercial)])
+def credits(db: Session = Depends(get_db)):
+    return bucket_balances(db, ensure_workspace(db).id)
+
+
+@router.post("/credits/grants", dependencies=[Depends(require_local_commercial)])
+def add_credit_grant(payload: CreditGrant, db: Session = Depends(get_db)):
+    workspace_id = ensure_workspace(db).id
+    try:
+        grant_credits(db, workspace_id, payload.amount, payload.bucket, payload.reason, payload.expires_at)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    db.commit()
+    return bucket_balances(db, workspace_id)
+
+
+@router.post("/credits/consume", dependencies=[Depends(require_local_commercial)])
+def spend_credits(payload: CreditConsume, db: Session = Depends(get_db)):
+    workspace_id = ensure_workspace(db).id
+    if payload.project_id and db.get(Project, payload.project_id) is None:
+        raise HTTPException(404, "Project not found")
+    try:
+        consume_credits(db, workspace_id, payload.amount, payload.reason, payload.project_id)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from exc
+    db.commit()
+    return bucket_balances(db, workspace_id)
+
+
+class AssetRights(BaseModel):
+    source: str = Field(min_length=1, max_length=2000)
+    status: Literal["unverified", "approved", "restricted", "rejected"]
+    license: str = Field(default="", max_length=2000)
+    restrictions: str = Field(default="", max_length=2000)
+
+
+@router.patch("/assets/{asset_id}/rights", dependencies=[Depends(require_local_commercial)])
+def update_asset_rights(asset_id: str, payload: AssetRights, db: Session = Depends(get_db)):
+    asset = db.get(Asset, asset_id)
+    if asset is None:
+        raise HTTPException(404, "Asset not found")
+    if payload.status in {"approved", "restricted"} and not payload.license.strip():
+        raise HTTPException(422, "Record the license or permission before approving an asset.")
+    asset.rights_json = payload.model_dump()
+    db.commit()
+    return {"id": asset_id, "rights_json": asset.rights_json}
 
 
 class PreviewRequest(BaseModel):
