@@ -221,6 +221,16 @@ class CreditLedger(Base):
     created_at: Mapped[datetime] = mapped_column(default=now)
 
 
+class BillingOperation(Base):
+    """An externally fulfilled purchase or a metered project, recorded with its ledger entries."""
+
+    __tablename__ = "billing_operations"
+    key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspace_accounts.id", ondelete="CASCADE"), index=True)
+    amount: Mapped[float] = mapped_column(Float)
+    created_at: Mapped[datetime] = mapped_column(default=now)
+
+
 class WorkspaceSubscription(Base):
     __tablename__ = "workspace_subscriptions"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)

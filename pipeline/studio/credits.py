@@ -60,13 +60,19 @@ def grant_credits(db: Session, workspace_id: str, amount: Decimal, bucket: str, 
     return entry
 
 
+def lock_workspace_credits(db: Session, workspace_id: str) -> bool:
+    # Acquire a write lock before reading the balance, including under SQLite.
+    result = db.execute(update(WorkspaceAccount).where(WorkspaceAccount.id == workspace_id)
+                        .values(name=WorkspaceAccount.name))
+    return result.rowcount == 1
+
+
 def consume_credits(db: Session, workspace_id: str, amount: Decimal, reason: str,
                     project_id: str | None = None) -> None:
     if not amount.is_finite() or amount <= 0:
         raise ValueError("Credits must be positive.")
-    # Acquire a write lock before reading the balance, including under SQLite.
-    db.execute(update(WorkspaceAccount).where(WorkspaceAccount.id == workspace_id)
-               .values(name=WorkspaceAccount.name))
+    if not lock_workspace_credits(db, workspace_id):
+        raise ValueError("Credit workspace not found.")
     lots = _lots(db, workspace_id, datetime.now(timezone.utc))
     if sum(value for entries in lots.values() for _, value in entries) < amount:
         raise ValueError("Insufficient credits.")

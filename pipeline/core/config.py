@@ -1,4 +1,8 @@
+from decimal import Decimal
 from pathlib import Path
+from typing import Annotated
+
+from pydantic import Field
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -48,6 +52,9 @@ class Settings(BaseSettings):
     stripe_webhook_secret: str | None = None
     stripe_price_id: str | None = None
     stripe_credit_price_id: str | None = None
+    stripe_monthly_credits: Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=3)] = Decimal(0)
+    stripe_pack_credits: Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=3)] = Decimal(0)
+    aivatar_render_credits_per_minute: Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=3)] = Decimal(0)
 
 
     # Voice providers. Endpoint URLs remain configurable because the supplied requirements do not

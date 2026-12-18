@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from threading import Event, Lock, Thread
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from pipeline.assets.service import generate_visual_assets
 from pipeline.core.config import settings
@@ -168,12 +168,12 @@ class JobManager:
             job = db.get(Job, job_id)
             if not job or job.state in {JobState.COMPLETED.value, JobState.FAILED.value, JobState.CANCELLED.value}:
                 return False
-            job.cancel_requested = True
+            values = {"cancel_requested": True}
             if job.state == JobState.QUEUED.value:
-                job.state = JobState.CANCELLED.value
-                job.finished_at = datetime.now(timezone.utc)
+                values.update(state=JobState.CANCELLED.value, finished_at=datetime.now(timezone.utc))
+            result = db.execute(update(Job).where(Job.id == job_id, Job.state == job.state).values(**values))
             db.commit()
-            return True
+            return result.rowcount == 1
 
     def retry(self, job_id: str) -> bool:
         with SessionLocal() as db:
@@ -273,20 +273,22 @@ class JobManager:
                 try:
                     self._start_job(db, job)
                     with self._heartbeat(job_id):
-                        result = run_production(
+                        run_production(
                             db,
                             project,
                             progress=lambda stage, fraction: self._update_progress(job_id, stage, fraction),
+                            job=job,
                         )
-                    job.payload_json = {**(job.payload_json or {}), "result": result}
-                    self._complete_job(db, job)
                 except Exception as exc:
+                    db.rollback()
                     self._fail_job(db, job, exc)
 
     def _update_progress(self, job_id: str, stage: str, fraction: float) -> None:
         with SessionLocal() as db:
             job = db.get(Job, job_id)
             if job and job.state == JobState.RUNNING.value:
+                if job.cancel_requested:
+                    raise RuntimeError("Studio render canceled before delivery.")
                 job.progress = max(0.05, min(0.99, float(fraction)))
                 job.payload_json = {**(job.payload_json or {}), "stage": stage}
                 db.commit()

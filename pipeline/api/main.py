@@ -158,7 +158,9 @@ def projects(db: Session=Depends(get_db)):
 def project(project_id: str, db: Session=Depends(get_db)):
     p=db.get(Project,project_id)
     if not p: raise HTTPException(404,"Project not found")
-    data=obj(p); data["scenes"]=[obj(s) for s in p.scenes]; data["final_mp4"]=str(settings.aivatar_workspace/"projects"/p.id/"final.mp4") if (settings.aivatar_workspace/"projects"/p.id/"final.mp4").exists() else None
+    final_path = settings.aivatar_workspace / "projects" / p.id / "final.mp4"
+    data=obj(p); data["scenes"]=[obj(s) for s in p.scenes]
+    data["final_mp4"] = str(final_path) if final_path.is_file() and (not p.production_json or p.state == "COMPLETED") else None
     return data
 
 @app.post("/projects/{project_id}/voice")

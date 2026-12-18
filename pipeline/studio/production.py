@@ -2,11 +2,13 @@
 import json
 import shutil
 from pathlib import Path
-from sqlalchemy import select
+from sqlalchemy import select, update
 from pipeline.core.config import settings
+from pipeline.core.enums import JobState
 from pipeline.core.services import generate_master_voice
-from pipeline.models.entities import Asset, Avatar, Channel, Scene, RenderHistory, CostEntry
+from pipeline.models.entities import Asset, Avatar, Channel, Job, Scene, RenderHistory, CostEntry, now
 from pipeline.studio.planning import ProductionOptions, build_plan
+from pipeline.studio.render_billing import render_credits, settle_render
 from pipeline.assets.service import generate_visual_assets
 from pipeline.presenter.service import generate_presenter_for_scene
 from pipeline.render.composite import compose_presenter_scene
@@ -99,7 +101,7 @@ def _prepare_uploaded_asset(source: Path, output: Path, duration: float, width: 
     return output
 
 
-def run_production(db, project, progress=lambda stage, fraction: None):
+def run_production(db, project, progress=lambda stage, fraction: None, *, job: Job | None = None):
     options = ProductionOptions(**project.production_json)
     _automatic_music(options)
     demo = options.mode == "demo"
@@ -207,12 +209,34 @@ def run_production(db, project, progress=lambda stage, fraction: None):
         raise ValueError("Export failed video dimensions or audio checks")
     if abs(actual_duration - duration) > max(.5, len(clips) / 30):
         raise ValueError("Export duration differs from narration; retained media can be retried")
-    pending.replace(final)
-    project.state = "COMPLETED"; project.final_duration = actual_duration; project.error = None
-    project.actual_cost_usd = sum(c.actual_cost_usd for c in db.scalars(select(CostEntry).where(CostEntry.project_id == project.id)).all())
-    db.add(RenderHistory(project_id=project.id, output_path=str(final.resolve()), duration=actual_duration,
-        width=width, height=height, fps=DELIVERY_FPS, qc_json={"mode": options.mode, "audio": True, "captions": options.captions,
-        "music": bool(options.music_path), "timestamp_source": "provider timestamps when available, otherwise heuristic"}))
-    db.commit()
-    return {"final": str(final), "duration": actual_duration, "mode": options.mode}
+    progress("Finalizing delivery", .99)
+    try:
+        if job is not None:
+            finished = now()
+            updated = db.execute(update(Job).where(
+                Job.id == job.id, Job.state == JobState.RUNNING.value, Job.cancel_requested.is_(False),
+            ).values(state=JobState.COMPLETED.value, progress=1, finished_at=finished, heartbeat_at=finished))
+            if updated.rowcount != 1:
+                raise RuntimeError("Studio render stopped before delivery.")
+        credits = settle_render(db, project.id, render_credits(actual_duration, demo))
+        result = {"final": str(final), "duration": actual_duration, "mode": options.mode, "render_credits": credits}
+        if job is not None:
+            job.payload_json = {**(job.payload_json or {}), "stage": "Delivered", "result": result}
+        project.state = "COMPLETED"
+        project.final_duration = actual_duration
+        project.error = None
+        project.actual_cost_usd = sum(c.actual_cost_usd for c in db.scalars(
+            select(CostEntry).where(CostEntry.project_id == project.id)).all())
+        db.add(RenderHistory(project_id=project.id, output_path=str(final.resolve()), duration=actual_duration,
+            width=width, height=height, fps=DELIVERY_FPS, qc_json={"mode": options.mode, "audio": True,
+            "captions": options.captions, "music": bool(options.music_path), "render_credits": credits,
+            "timestamp_source": "provider timestamps when available, otherwise heuristic"}))
+        db.flush()
+        pending.replace(final)
+        db.commit()
+    except Exception:
+        # The worker records failures separately from the staged debit.
+        db.rollback()
+        raise
+    return result
 

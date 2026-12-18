@@ -15,7 +15,9 @@ from pipeline.storage.db import get_db
 from pipeline.models.schemas import AvatarCreate
 from pipeline.product import ConsentStatus, Niche, ProductionMode, profile_catalog
 from pipeline.studio.planning import ProductionOptions, build_plan
-from pipeline.studio.commercial import router as commercial_router, commercial_status
+from pipeline.studio.commercial import router as commercial_router, commercial_status, ensure_workspace
+from pipeline.studio.credits import bucket_balances
+from pipeline.studio.render_billing import render_credits
 
 router = APIRouter(prefix="/studio", tags=["Channel Studio"])
 _submission_lock = Lock()
@@ -86,7 +88,13 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
                              for s in plan['scenes'] if s['type'] != 'FULL_VISUAL') if options.mode == 'production' else 0
     if presenter_estimate > options.budget_usd:
         blockers.append(f"The existing presenter guard estimates ${presenter_estimate:.2f}; increase the budget or reduce presenter coverage.")
+    credit_estimate = render_credits(plan["duration"], options.mode == "demo")
+    if credit_estimate:
+        workspace = ensure_workspace(db)
+        if bucket_balances(db, workspace.id)["total"] < float(credit_estimate):
+            blockers.append(f"Estimated delivery needs {credit_estimate.normalize():f} credits. Add credits before generating.")
     return {**plan, "blockers": blockers, "warnings": warnings, "ready": not blockers,
+            "estimated_render_credits": float(credit_estimate),
             "presenter_guard_estimate_usd": presenter_estimate,
             "total_cost_usd": None, "cost_note": "Voice and visual costs are not quoted. Actual usage appears when providers report it."}
 
@@ -104,7 +112,8 @@ def workspace(db: Session = Depends(get_db)):
                       "reported_cost_usd": round(sum(c.actual_cost_usd for c in db.scalars(select(CostEntry)).all()), 4),
                       "cost_note": "Provider-reported amounts only; zero can mean unreported.",
                       "concurrent_projects": settings.aivatar_max_project_jobs},
-            "deployment": "local", "billing_enabled": commercial["features"]["stripe_subscriptions"],
+            "deployment": "local", "billing_enabled": any(commercial["features"][feature] for feature in
+                ("stripe_subscriptions", "stripe_prepaid_credits", "render_billing")),
             "remote_team_access": commercial["features"]["team_roles"], "commercial": commercial}
 
 
@@ -161,12 +170,15 @@ def production(project_id: str, db: Session = Depends(get_db)):
 
 @router.get("/productions/{project_id}/files/{kind}")
 def download(project_id: str, kind: str, db: Session = Depends(get_db)):
-    if not db.get(Project, project_id):
+    project = db.get(Project, project_id)
+    if not project:
         raise HTTPException(404, "Project not found")
     allowed = {"video": ("final.mp4", "video/mp4"), "captions": ("captions/captions.srt", "application/x-subrip"),
                "plan": ("production-plan.json", "application/json")}
     if kind not in allowed:
         raise HTTPException(404, "Unknown export")
+    if kind == "video" and project.state != "COMPLETED":
+        raise HTTPException(404, "Export is not ready")
     relative, media_type = allowed[kind]
     base = (settings.aivatar_workspace / "projects" / project_id).resolve()
     path = base / relative

@@ -4,12 +4,12 @@ The local account is intentionally single-user. Stripe and external auth are opt
 environment variables; no payment or invitation is sent by merely opening Channel Studio.
 """
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select, update
@@ -19,6 +19,7 @@ from pipeline.models.entities import Asset, Project, WorkspaceAccount, Workspace
 from pipeline.storage.db import get_db
 from pipeline.providers.registry import voice_provider
 from pipeline.studio.credits import bucket_balances, consume_credits, grant_credits
+from pipeline.studio.stripe_billing import checkout_enabled, checkout_metadata, checkout_offer, fulfill_event, verified_event
 
 router = APIRouter(prefix="/commercial", tags=["Commercial controls"])
 
@@ -58,8 +59,9 @@ def commercial_status(db: Session) -> dict:
             "transitions": ["cut", "crossfade", "fade", "wipeleft", "slideright"],
             "scene_direction": True,
             "team_roles": settings.aivatar_auth_mode != "local",
-            "stripe_subscriptions": bool(settings.stripe_secret_key and settings.stripe_price_id),
-            "stripe_prepaid_credits": bool(settings.stripe_secret_key and settings.stripe_credit_price_id),
+            "stripe_subscriptions": checkout_enabled("subscription"),
+            "stripe_prepaid_credits": checkout_enabled("credits"),
+            "render_billing": settings.aivatar_render_credits_per_minute > 0,
         },
         "deployment": {"auth_mode": settings.aivatar_auth_mode, "public_base_url": settings.aivatar_public_base_url,
                        "stripe_configured": bool(settings.stripe_secret_key),
@@ -275,15 +277,24 @@ class CheckoutRequest(BaseModel):
 
 @router.post("/checkout")
 def checkout(payload: CheckoutRequest, db: Session = Depends(get_db)):
-    price_id = settings.stripe_price_id if payload.kind == "subscription" else settings.stripe_credit_price_id
-    if not settings.stripe_secret_key or not price_id:
-        raise HTTPException(409, "Stripe is not configured. Add STRIPE_SECRET_KEY and the matching price ID on the server.")
+    price_id, amount = checkout_offer(payload.kind)
+    if not checkout_enabled(payload.kind):
+        raise HTTPException(409, "Configure the Stripe key, webhook secret, price, and credit allotment.")
     account = ensure_workspace(db)
+    subscription = db.scalar(select(WorkspaceSubscription).where(WorkspaceSubscription.workspace_id == account.id))
+    if payload.kind == "subscription" and subscription and subscription.status == "active":
+        raise HTTPException(409, "This workspace already has an active subscription.")
     data = {"mode": "subscription" if payload.kind == "subscription" else "payment",
             "line_items[0][price]": price_id, "line_items[0][quantity]": "1",
             "success_url": payload.success_url or f"{settings.aivatar_public_base_url}/channel-studio?checkout=success",
             "cancel_url": payload.cancel_url or f"{settings.aivatar_public_base_url}/channel-studio?checkout=cancel",
             "client_reference_id": account.id}
+    for key, value in checkout_metadata(payload.kind, account.id, price_id, amount).items():
+        data[f"metadata[{key}]"] = value
+        if payload.kind == "subscription":
+            data[f"subscription_data[metadata][{key}]"] = value
+    if subscription and subscription.provider_customer_id:
+        data["customer"] = subscription.provider_customer_id
     try:
         with httpx.Client(timeout=20) as client:
             response = client.post("https://api.stripe.com/v1/checkout/sessions", data=data,
@@ -293,3 +304,30 @@ def checkout(payload: CheckoutRequest, db: Session = Depends(get_db)):
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(502, "Stripe checkout could not be created") from exc
     return {"checkout_url": session.get("url"), "session_id": session.get("id"), "kind": payload.kind}
+
+
+async def stripe_event(request: Request) -> dict:
+    if not settings.stripe_webhook_secret:
+        raise HTTPException(503, "Stripe webhook secret is not configured.")
+    try:
+        event = verified_event(await request.body(), request.headers.get("Stripe-Signature", ""),
+                               settings.stripe_webhook_secret)
+    except (ValueError, UnicodeError) as exc:
+        raise HTTPException(400, "Invalid Stripe webhook signature or payload.") from exc
+    key = settings.stripe_secret_key or ""
+    if key.startswith(("sk_live_", "rk_live_")) and event.get("livemode") is not True:
+        raise HTTPException(400, "Stripe event mode does not match the configured API key.")
+    if key.startswith(("sk_test_", "rk_test_")) and event.get("livemode") is not False:
+        raise HTTPException(400, "Stripe event mode does not match the configured API key.")
+    return event
+
+
+@router.post("/stripe/webhook")
+def stripe_webhook(event: dict = Depends(stripe_event), db: Session = Depends(get_db)):
+    try:
+        outcome = fulfill_event(db, event)
+        db.commit()
+    except (KeyError, TypeError, AttributeError, ValueError, InvalidOperation, OverflowError) as exc:
+        db.rollback()
+        raise HTTPException(400, "Invalid Stripe fulfillment data.") from exc
+    return {"outcome": outcome}
