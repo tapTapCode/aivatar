@@ -1,5 +1,6 @@
 from pydantic import BaseModel, Field
 from pipeline.product import ConsentStatus, Niche, ProductionMode
+from pipeline.render.profile import AspectRatio, Resolution
 
 class ChannelCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
@@ -28,8 +29,8 @@ class ProjectCreate(BaseModel):
     script: str = Field(min_length=1)
     expected_duration: float = Field(default=60.0, gt=0, le=7200)
     presenter_target: float = Field(default=0.30, ge=0, le=1)
-    resolution: str = "1080p"
-    aspect_ratio: str = "16:9"
+    resolution: Resolution = "1080p"
+    aspect_ratio: AspectRatio = "16:9"
     budget_usd: float = Field(default=5.0, gt=0, le=1000)
     visual_density: float = Field(default=0.65, ge=0, le=1)
 

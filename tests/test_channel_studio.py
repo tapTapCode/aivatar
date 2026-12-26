@@ -293,6 +293,20 @@ def test_duplicate_active_submission_reuses_job(studio):
     assert response['job_id']==job_id and response['reused'] is True
 
 
+def test_native_image_uploads(studio, tmp_path):
+    from pipeline.providers.mock import MockImageProvider
+    from pipeline.render.ffmpeg import ffprobe
+
+    client, _, _ = studio
+    image = MockImageProvider().generate("fixture", tmp_path, width=2560, height=1440)
+    for kind in ("image", "asset"):
+        response = client.post(f"/studio/uploads/{kind}", content=image.path.read_bytes(),
+                               headers={"X-Filename": "scene.png"})
+        assert response.status_code == 200
+        stream = ffprobe(Path(response.json()["path"]))["streams"][0]
+        assert (stream["width"], stream["height"]) == (2560, 1440)
+
+
 def test_bad_media_rejected(studio):
     client,_,_=studio
     response=client.post('/studio/uploads/image',content=b'not an image',headers={'X-Filename':'image.png'})

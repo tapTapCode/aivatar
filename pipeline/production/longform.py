@@ -20,7 +20,7 @@ def _write_captions(path: Path, minutes: int) -> None:
 
 
 def ensure_one_minute_seed(workdir: Path, width: int = 1920, height: int = 1080, fps: int = 30) -> Path:
-    seed = workdir / "seed_60s.mp4"
+    seed = workdir / f"seed_60s_{width}x{height}_{fps}fps.mp4"
     if seed.exists() and seed.stat().st_size > 100_000:
         return seed
     workdir.mkdir(parents=True, exist_ok=True)
@@ -44,7 +44,9 @@ def assemble_longform_proof(output_dir: Path, minutes: int, *, width: int = 1920
     concat_file.write_text("\n".join(f"file '{seed.resolve()}'" for _ in range(minutes)), encoding="utf-8")
     timeline = output_dir / f"timeline_{minutes}m.mp4"
     started = time.monotonic()
-    run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", str(timeline)])
+    # Keep the first video frame at zero despite the AAC encoder's negative priming timestamp.
+    run(["ffmpeg", "-y", "-loglevel", "error", "-copyts", "-f", "concat", "-safe", "0",
+         "-i", str(concat_file), "-c", "copy", str(timeline)])
     srt = output_dir / f"captions_{minutes}m.srt"
     _write_captions(srt, minutes)
     final = output_dir / f"aivatar-longform-{minutes}m.mp4"

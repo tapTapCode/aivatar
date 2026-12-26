@@ -14,18 +14,23 @@ class FalFluxProvider(ImageProvider):
 
     name = "fal_flux"
 
+    @staticmethod
+    def request_dimensions(width: int, height: int) -> tuple[int, int]:
+        # https://fal.ai/models/fal-ai/flux-2/api accepts 512..2048 per axis.
+        # Fit the full composition inside the cap, e.g. 2560x1440 -> 2048x1152.
+        scale = min(1.0, 2048 / max(width, height))
+        return max(512, round(width * scale)), max(512, round(height * scale))
+
     def generate(self, prompt: str, output_dir: Path, **kwargs) -> ProviderResult:
         if not settings.fal_api_key:
             raise ProviderUnavailable("FAL_API_KEY is not configured")
 
         model = settings.fal_model
+        width, height = self.request_dimensions(int(kwargs.get("width", 1280)), int(kwargs.get("height", 720)))
         headers = {"Authorization": f"Key {settings.fal_api_key}", "Content-Type": "application/json"}
         payload = {
             "prompt": prompt,
-            "image_size": {
-                "width": int(kwargs.get("width", 1280)),
-                "height": int(kwargs.get("height", 720)),
-            },
+            "image_size": {"width": width, "height": height},
             "num_images": 1,
             "output_format": "png",
             "enable_safety_checker": True,

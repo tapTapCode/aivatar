@@ -1,6 +1,5 @@
 """One approved job: voice -> timed scenes -> media -> composition -> QC -> export."""
 import json
-import shutil
 from pathlib import Path
 from sqlalchemy import select, update
 from pipeline.core.config import settings
@@ -13,8 +12,12 @@ from pipeline.assets.service import generate_visual_assets
 from pipeline.presenter.service import generate_presenter_for_scene
 from pipeline.render.composite import compose_presenter_scene
 from pipeline.render.ffmpeg import run, ffprobe
-from pipeline.render.graph import project_dirs
-from pipeline.render.profile import DELIVERY_CRF, DELIVERY_FPS, DELIVERY_PIXEL_FORMAT, DELIVERY_PRESET, DELIVERY_SAMPLE_ASPECT_RATIO, conform_filter, dimensions
+from pipeline.render.graph import concat_video, project_dirs
+from pipeline.render.media import delivery_qc, normalize_video, video_stream
+from pipeline.render.profile import (
+    DELIVERY_CRF, DELIVERY_FPS, DELIVERY_PIXEL_FORMAT, DELIVERY_PRESET, DELIVERY_TIMESCALE,
+    dimensions, scene_duration, source_quality,
+)
 from pipeline.queue.resources import resource_limits
 
 
@@ -34,29 +37,29 @@ def _automatic_music(options: ProductionOptions) -> None:
 
 def _assemble_timeline(clips: list[Path], timeline: Path, style: str) -> None:
     if style == "cut" or len(clips) == 1:
-        run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i",
-             str(timeline.parent / "studio_concat.txt"), "-c", "copy", str(timeline)])
+        concat_video(clips, timeline)
         return
     transition = {"crossfade": "fade", "fade": "fade", "wipeleft": "wipeleft", "slideright": "slideright"}.get(style, "fade")
-    duration = 0.35
     command = ["ffmpeg", "-y", "-loglevel", "error"]
     for clip in clips:
         command += ["-i", str(clip)]
     filters = []
     current = "[0:v]"
-    elapsed = 0.0
-    # Scene durations are read from the normalized clips so transition timing stays deterministic.
+    elapsed = 0
+    frames = [int(video_stream(ffprobe(clip))["nb_frames"]) for clip in clips]
+    # Extend the outgoing frame only during the dissolve. Each incoming clip
+    # starts at its narration beat, even on timelines with many transitions.
     for i in range(1, len(clips)):
-        info = ffprobe(clips[i - 1])
-        previous = float(info["format"]["duration"])
-        elapsed += previous - duration
+        elapsed += frames[i - 1]
+        overlap = min(10, frames[i] - 1)
         output = f"[v{i}]"
-        filters.append(f"{current}[{i}:v]xfade=transition={transition}:duration={duration}:offset={max(0, elapsed):.3f}{output}")
+        filters.append(f"{current}tpad=stop_mode=clone:stop={overlap + 1}[pad{i}]")
+        filters.append(f"[pad{i}][{i}:v]xfade=transition={transition}:duration={overlap / DELIVERY_FPS:.6f}:offset={elapsed / DELIVERY_FPS:.6f}{output}")
         current = output
-    # xfade overlaps clips; clone the final frame for the overlap budget so narration and
-    # video retain the same total duration.
-    filters.append(f"{current}tpad=stop_mode=clone:stop_duration={duration * (len(clips) - 1):.3f}[vfinal]")
-    command += ["-filter_complex", ";".join(filters), "-map", "[vfinal]", "-an", "-c:v", "libx264", "-preset", DELIVERY_PRESET, "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(timeline)]
+    filters.append(f"{current}fps={DELIVERY_FPS},setsar=1[vfinal]")
+    command += ["-filter_complex", ";".join(filters), "-map", "[vfinal]", "-an", "-c:v", "libx264",
+                "-preset", DELIVERY_PRESET, "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT,
+                "-video_track_timescale", str(DELIVERY_TIMESCALE), str(timeline)]
     run(command)
 
 
@@ -76,29 +79,21 @@ def _finish_video(timeline: Path, audio: Path, output: Path, duration: float, op
         escaped = str(captions.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "'\\''")
         filters.append(f"subtitles=filename='{escaped}':force_style='FontName=DejaVu Sans,FontSize={options.caption_size},Outline=2,Shadow=0,MarginV=32,MarginL=32,MarginR=32,Alignment=2'")
     if filters:
-        command += ["-vf", ",".join(filters), "-c:v", "libx264", "-preset", DELIVERY_PRESET, "-crf", str(DELIVERY_CRF)]
+        command += ["-vf", ",".join(filters), "-c:v", "libx264", "-preset", DELIVERY_PRESET,
+                    "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT]
     else:
         command += ["-c:v", "copy"]
-    command += ["-c:a", "aac", "-b:a", "192k", "-t", str(duration), "-movflags", "+faststart", str(output)]
+    command += ["-c:a", "aac", "-b:a", "192k", "-t", str(duration), "-video_track_timescale",
+                str(DELIVERY_TIMESCALE), "-movflags", "+faststart", str(output)]
     run(command)
 
 
-def _prepare_uploaded_asset(source: Path, output: Path, duration: float, width: int, height: int) -> Path:
-    """Normalize a user-supplied image or clip for deterministic scene composition."""
-    info = ffprobe(source)
-    has_video = any(stream.get("codec_type") == "video" for stream in info.get("streams", []))
-    output.parent.mkdir(parents=True, exist_ok=True)
-    if has_video:
-        input_args = ["-stream_loop", "-1", "-i", str(source)]
-    else:
-        input_args = ["-loop", "1", "-i", str(source)]
-    run([
-        "ffmpeg", "-y", "-loglevel", "error", *input_args,
-        "-vf", conform_filter(width, height),
-        "-t", f"{duration:.3f}", "-an", "-c:v", "libx264", "-preset", DELIVERY_PRESET, "-crf", str(DELIVERY_CRF),
-        "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(output),
-    ])
-    return output
+def _source_summary(sources: list[dict]) -> dict:
+    states = {item["state"] for item in sources}
+    for state in ("downgraded", "upscaled", "unknown", "native"):
+        if state in states:
+            return {"state": state, "sources": sources}
+    return {"state": "unknown", "sources": sources}
 
 
 def run_production(db, project, progress=lambda stage, fraction: None, *, job: Job | None = None):
@@ -139,76 +134,70 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
     progress("Preparing supporting visuals", .22)
     # Reuses provider-source cache after an interruption. Demo cache is isolated from paid media.
     # Uploaded creator assets take priority; the provider fills only scenes without a supplied asset.
-    visual_scene_count = sum(scene.type != "PRESENTER" for scene in project.scenes)
-    if not options.asset_paths or len(options.asset_paths) < visual_scene_count:
-        generate_visual_assets(db, project, mock=demo)
+    visual_scenes = [scene for scene in project.scenes if scene.type != "PRESENTER"]
+    missing = {scene.id for scene in visual_scenes[len(options.asset_paths):]}
+    if missing:
+        generate_visual_assets(db, project, mock=demo, scene_ids=missing)
     visuals = {}
     for asset in db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "visual")
                             .order_by(Asset.created_at.desc())).all():
         if asset.scene_id and asset.scene_id not in visuals and Path(asset.path).is_file():
-            visuals[asset.scene_id] = Path(asset.path)
+            visuals[asset.scene_id] = asset
     width, height = dimensions(options.aspect_ratio, options.resolution)
     clips = []
+    sources = []
     uploaded_index = 0
     for index, scene in enumerate(project.scenes):
         progress(f"Producing scene {index + 1}/{len(project.scenes)}", .45 + .38 * index / len(project.scenes))
         presenter = None
-        uploaded_visual = None
+        visual_source = None
         if scene.type != "PRESENTER" and uploaded_index < len(options.asset_paths):
-            raw_asset = Path(options.asset_paths[uploaded_index])
+            visual_source = Path(options.asset_paths[uploaded_index])
             uploaded_index += 1
-            uploaded_visual = _prepare_uploaded_asset(
-                raw_asset,
-                dirs["render"] / f"uploaded_asset_{uploaded_index:03}.mp4",
-                scene.end - scene.start,
-                width,
-                height,
-            )
+            quality = source_quality(video_stream(ffprobe(visual_source)), width, height)
+            if visual_source.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+                quality["fps"] = None
+            sources.append({"name": visual_source.name, "scene": scene.ordinal, **quality})
+        elif scene.type != "PRESENTER" and scene.id in visuals:
+            visual = visuals[scene.id]
+            visual_source = Path(visual.path)
+            quality = (visual.metadata_json or {}).get("source_quality") or {"state": "unknown"}
+            sources.append({"name": visual.provider, "scene": scene.ordinal, **quality})
         if scene.type in {"PRESENTER", "SPLIT", "PIP"}:
             with resource_limits.reserve("presenter"):
                 result = generate_presenter_for_scene(db, project, scene,
                     provider_name="mock_presenter" if demo else avatar.presenter_provider, allow_fallback=False)
                 presenter = Path(result["path"])
+                sources.append({"name": presenter.name, "scene": scene.ordinal,
+                                **(result.get("source_quality") or {"state": "unknown"})})
         output = dirs["render"] / f"studio_scene_{scene.ordinal:04}.mp4"
-        seconds = scene.end - scene.start
+        seconds = scene_duration(scene.start, scene.end)
         with resource_limits.reserve("ffmpeg"):
-            visual_source = uploaded_visual or visuals.get(scene.id)
             if presenter:
                 compose_presenter_scene(scene.type, presenter, visual_source, output, seconds,
                     layout={**(scene.layout_json or {}), "preset": DELIVERY_PRESET, "background_color": options.background_color},
                     width=width, height=height, fps=DELIVERY_FPS)
             else:
-                source = visual_source
-                if not source: raise ValueError(f"Missing visual for scene {scene.ordinal}")
-                run(["ffmpeg", "-y", "-loglevel", "error", "-stream_loop", "-1", "-i", str(source),
-                     "-vf", conform_filter(width, height),
-                     "-t", f"{seconds:.3f}", "-an", "-c:v", "libx264", "-preset", DELIVERY_PRESET, "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(output)])
-            # Normalize timebase and SAR for reliable concatenation across providers/layouts.
-            normalized = output.with_name(output.stem + "_normalized.mp4")
-            run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(output), "-vf", f"setsar={DELIVERY_SAMPLE_ASPECT_RATIO},fps={DELIVERY_FPS},tpad=stop_mode=clone:stop_duration=1",
-                 "-t", f"{seconds:.3f}", "-an", "-c:v", "libx264", "-preset", DELIVERY_PRESET, "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, "-video_track_timescale", "15360", str(normalized)])
-        scene.render_path = str(normalized)
+                if not visual_source:
+                    raise ValueError(f"Missing visual for scene {scene.ordinal}")
+                normalize_video(visual_source, output, width, height, seconds)
+        scene.render_path = str(output)
         db.commit()
-        clips.append(normalized)
+        clips.append(output)
     progress("Mixing music and assembling video", .85)
-    concat = dirs["render"] / "studio_concat.txt"
-    concat.write_text("\n".join("file '" + str(p.resolve()).replace("'", "'\\''") + "'" for p in clips))
     timeline = dirs["render"] / "studio_timeline.mp4"
     final = dirs["base"] / "final.mp4"
     pending = dirs["base"] / "pending_final.mp4"
     project.state = "RENDERING"; db.commit()
     with resource_limits.reserve("ffmpeg"):
-        _assemble_timeline(clips, timeline, options.transition_style)
+        if len(clips) == 1:
+            timeline = clips[0]
+        else:
+            _assemble_timeline(clips, timeline, options.transition_style)
         _finish_video(timeline, Path(master.path), pending, duration, options, dirs["captions"] / "captions.srt")
     progress("Checking exported video", .96)
-    info = ffprobe(pending)
-    video = next((s for s in info["streams"] if s["codec_type"] == "video"), {})
-    audio = next((s for s in info["streams"] if s["codec_type"] == "audio"), {})
-    actual_duration = float(info["format"]["duration"])
-    if (video.get("width"), video.get("height")) != (width, height) or not audio:
-        raise ValueError("Export failed video dimensions or audio checks")
-    if abs(actual_duration - duration) > max(.5, len(clips) / 30):
-        raise ValueError("Export duration differs from narration; retained media can be retried")
+    delivery = delivery_qc(pending, width, height, duration)
+    actual_duration = delivery["duration"]
     progress("Finalizing delivery", .99)
     try:
         if job is not None:
@@ -229,6 +218,7 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
             select(CostEntry).where(CostEntry.project_id == project.id)).all())
         db.add(RenderHistory(project_id=project.id, output_path=str(final.resolve()), duration=actual_duration,
             width=width, height=height, fps=DELIVERY_FPS, qc_json={"mode": options.mode, "audio": True,
+            "source_quality": _source_summary(sources), "delivery": delivery,
             "captions": options.captions, "music": bool(options.music_path), "render_credits": credits,
             "timestamp_source": "provider timestamps when available, otherwise heuristic"}))
         db.flush()

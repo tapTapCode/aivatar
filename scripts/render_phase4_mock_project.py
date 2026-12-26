@@ -21,7 +21,7 @@ from pipeline.motion_graphics.templates import MotionGraphicSpec, apply_motion_g
 from pipeline.providers.mock import MockImageProvider, MockPresenterProvider, MockVideoProvider, MockVoiceProvider
 from pipeline.render.composite import compose_presenter_scene
 from pipeline.render.ffmpeg import run, sha256, write_caption_segments
-from pipeline.render.graph import project_dirs, qc_final, render_still_with_motion
+from pipeline.render.graph import concat_video, project_dirs, qc_final, render_still_with_motion
 
 
 def proof_scenes(duration: float) -> list[tuple[PlannedScene, dict]]:
@@ -181,15 +181,12 @@ def render(workspace: Path, duration: float = 60.0, project_id: str | None = Non
             ])
         rendered.append(out)
 
-    concat = dirs["render"] / "concat.txt"
-    concat.write_text("\n".join(f"file '{path.resolve()}'" for path in rendered), encoding="utf-8")
-    visual_timeline = dirs["render"] / "timeline_video.mp4"
-    run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(concat), "-c", "copy", str(visual_timeline)])
+    visual_timeline = concat_video(rendered, dirs["render"] / "timeline_video.mp4")
     final = dirs["base"] / "final.mp4"
     run([
         "ffmpeg", "-y", "-loglevel", "error", "-i", str(visual_timeline), "-i", str(voice.path), "-i", str(srt),
         "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
-        "-c:s", "mov_text", "-metadata:s:s:0", "language=eng", "-shortest", str(final),
+        "-c:s", "mov_text", "-metadata:s:s:0", "language=eng", str(final),
     ])
     qc = qc_final(final, duration)
     summary = strategy_summary(decisions)

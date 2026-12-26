@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -11,7 +10,9 @@ import httpx
 from pipeline.core.config import settings
 from pipeline.gpu.runpod import RunPodServerlessClient
 from pipeline.providers.base import PresenterProvider, ProviderResult, ProviderUnavailable
-from pipeline.render.ffmpeg import ffprobe, run
+from pipeline.render.ffmpeg import ffprobe, run, sha256
+from pipeline.render.media import normalize_video, video_stream
+from pipeline.render.profile import dimensions, source_quality
 from pipeline.storage.r2 import R2Storage
 
 
@@ -172,6 +173,16 @@ class HeyGenClient:
         return destination
 
 
+def _heygen_frame(aspect_ratio: str, resolution: str, engine: str) -> tuple[str, tuple[int, int]]:
+    # The Avatar 6 application API calls a 1440-short-edge frame "2k".
+    if engine in {"heygen-avatar-6", "heygen-avatar-6-turbo"}:
+        if resolution == "1440p":
+            return "2k", dimensions(aspect_ratio, resolution)
+        return "1080p", dimensions(aspect_ratio, "1080p")
+    tier = "1080p" if resolution == "1440p" else resolution
+    return tier, dimensions(aspect_ratio, tier)
+
+
 class AuthorizedHeyGenProvider(PresenterProvider):
     name = "authorized_heygen"
 
@@ -193,23 +204,26 @@ class AuthorizedHeyGenProvider(PresenterProvider):
         title = str(kwargs.get("title") or f"Aivatar presenter {kwargs.get('scene_id', '')}").strip()
         api_mode = str(kwargs.get("api_mode") or settings.heygen_api_mode).lower()
         legacy = api_mode in {"legacy", "legacy_v2", "v2", "avatar3", "avatar_iii"}
+        engine = "avatar_iii_expected_legacy" if legacy else str(kwargs.get("engine") or settings.heygen_v3_engine)
+        aspect = str(kwargs.get("aspect_ratio") or "16:9")
+        tier, requested = _heygen_frame(aspect, str(kwargs.get("resolution") or "1080p"), engine)
         if legacy:
+            if "resolution" not in kwargs and "width" in kwargs and "height" in kwargs:
+                requested = int(kwargs["width"]), int(kwargs["height"])
             video_id = client.create_legacy_v2_video(
                 avatar_id=avatar_id,
                 audio_asset_id=asset_id,
                 title=title,
-                width=int(kwargs.get("width", 1920)),
-                height=int(kwargs.get("height", 1080)),
+                width=requested[0],
+                height=requested[1],
             )
-            engine = "avatar_iii_expected_legacy"
         else:
-            engine = str(kwargs.get("engine") or settings.heygen_v3_engine)
             video_id = client.create_v3_video(
                 avatar_id=avatar_id,
                 audio_asset_id=asset_id,
                 title=title,
-                resolution=str(kwargs.get("resolution") or "1080p"),
-                aspect_ratio=str(kwargs.get("aspect_ratio") or "16:9"),
+                resolution=tier,
+                aspect_ratio=aspect,
                 engine=engine,
                 remove_background=bool(kwargs.get("remove_background", False)),
             )
@@ -225,6 +239,7 @@ class AuthorizedHeyGenProvider(PresenterProvider):
                 "audio_asset_id": asset_id,
                 "api_mode": "legacy_v2" if legacy else "v3",
                 "engine": engine,
+                "requested_dimensions": requested,
                 "source_video_url_expiring": True,
             },
         )
@@ -367,14 +382,16 @@ class AuthorizedHiggsfieldProvider(PresenterProvider):
         title: str,
         manifest_path: Path,
     ) -> dict[str, Any]:
-        if destination.exists() and destination.stat().st_size > 100_000:
-            return json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {"reused": True}
+        if destination.exists() and destination.stat().st_size > 100_000 and manifest_path.exists():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest.get("resolution") == resolution and manifest.get("model") == model:
+                return manifest
         audio_url = client.upload_file(audio_path, "audio/wav")
         payload = {
             "image_url": image_url,
             "audio_url": audio_url,
             "duration": max(2, min(15, int(round(duration)))),
-            "resolution": "1080p" if resolution.lower() == "1080p" else "720p",
+            "resolution": resolution,
             "prompt": prompt,
             "negative_prompt": "distortion, frame tearing, duplicate face, extra limbs, text, watermark",
         }
@@ -383,6 +400,7 @@ class AuthorizedHiggsfieldProvider(PresenterProvider):
         client.download(str(status["video_url"]), destination)
         metadata = {
             "request_id": status.get("request_id"),
+            "resolution": resolution,
             "model": model,
             "audio_url_uploaded": True,
             "reference_image_uploaded": True,
@@ -410,7 +428,8 @@ class AuthorizedHiggsfieldProvider(PresenterProvider):
         )
         image_url = client.upload_file(reference_image, "image/png")
         model = str(kwargs.get("model") or settings.higgsfield_model)
-        resolution = str(kwargs.get("resolution", "1080p"))
+        resolution = "720p" if kwargs.get("resolution") == "720p" else "1080p"
+        aspect = str(kwargs.get("aspect_ratio", "16:9"))
         prompt = str(kwargs.get("prompt") or "Natural front-facing presenter speaking to camera with realistic blinking, subtle head movement, and accurate lip synchronization.")
         title = str(kwargs.get("title") or f"Aivatar presenter {kwargs.get('scene_id', '')}")
         scene_id = str(kwargs.get("scene_id", "higgsfield"))
@@ -423,9 +442,9 @@ class AuthorizedHiggsfieldProvider(PresenterProvider):
                 manifest_path=out.with_suffix(".json"),
             )
         else:
-            chunk_dir = output_dir / f"{scene_id}_chunks"
+            chunk_dir = output_dir / f"{scene_id}_chunks" / sha256(audio_path)
             chunk_dir.mkdir(parents=True, exist_ok=True)
-            chunk_audio = self._split_audio(audio_path, output_dir)
+            chunk_audio = self._split_audio(audio_path, chunk_dir)
             rendered_chunks: list[Path] = []
             request_ids: list[str] = []
             for index, chunk in enumerate(chunk_audio):
@@ -455,6 +474,8 @@ class AuthorizedHiggsfieldProvider(PresenterProvider):
             self.name,
             metadata={
                 **metadata,
+                "requested_dimensions": dimensions(aspect, resolution),
+                "resolution": resolution,
             },
         )
 
@@ -531,12 +552,8 @@ class ManualPresenterImportProvider(PresenterProvider):
         output_dir.mkdir(parents=True, exist_ok=True)
         out = output_dir / f"presenter_{kwargs.get('scene_id', 'manual')}.mp4"
         # Normalize to a silent H.264 clip. The authoritative master narration is mixed later.
-        from pipeline.render.profile import DELIVERY_CRF, DELIVERY_PIXEL_FORMAT, DELIVERY_PRESET, conform_filter, dimensions
         width, height = dimensions(str(kwargs.get("aspect_ratio", "16:9")), str(kwargs.get("resolution", "1080p")))
-        run([
-            "ffmpeg", "-y", "-loglevel", "error", "-i", str(source),
-            "-vf", conform_filter(width, height), "-t", f"{duration:.3f}", "-an", "-c:v", "libx264", "-preset", DELIVERY_PRESET,
-            "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT, str(out),
-        ])
+        quality = source_quality(video_stream(ffprobe(source)), width, height)
+        normalize_video(source, out, width, height, duration)
         actual = float(ffprobe(out)["format"]["duration"])
-        return ProviderResult(out, actual, self.name, metadata={"source_path": str(source)})
+        return ProviderResult(out, actual, self.name, metadata={"source_path": str(source), "source_quality": quality})

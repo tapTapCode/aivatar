@@ -233,10 +233,14 @@ async def upload(kind: str, request: Request):
                 if size > 100 * 1024 * 1024: raise HTTPException(413, "Media must be smaller than 100 MB")
                 handle.write(chunk)
         info = ffprobe(path)
-        expected = "video" if kind == "video" or suffix in {".mp4", ".webm", ".mov"} else ("audio" if kind in {"music", "narration"} else "image")
-        streams = [s for s in info.get("streams", []) if s.get("codec_type") == expected]
-        if not streams or (kind == "image" and not all(s.get("width", 0) > 0 and s.get("height", 0) > 0 for s in streams)):
+        # ffprobe exposes still images as video streams, including PNG/JPEG uploads.
+        expected = "audio" if kind in {"music", "narration"} else "video"
+        streams = [s for s in info.get("streams", []) if s.get("codec_type") == expected
+                   and not s.get("disposition", {}).get("attached_pic")]
+        if not streams or (expected == "video" and not all(s.get("width", 0) > 0 and s.get("height", 0) > 0 for s in streams)):
             raise ValueError("Wrong media type")
+        if suffix in extensions["image"] and streams[0]["codec_name"] not in {"png", "mjpeg", "webp"}:
+            raise ValueError("Expected a still image")
     except Exception as exc:
         path.unlink(missing_ok=True)
         if isinstance(exc, HTTPException): raise

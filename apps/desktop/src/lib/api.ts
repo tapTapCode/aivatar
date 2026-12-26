@@ -1,3 +1,4 @@
+import { outputFor } from "./delivery";
 import type {
   AssetMetadata,
   AuthConfig,
@@ -119,10 +120,9 @@ export async function loadWorkspace(_csrfToken = ""): Promise<WorkspaceData> {
     require_clean_export: true,
     approval_state: p.state === "COMPLETED" ? "approved" : "draft",
     output: {
-      width: 1920,
-      height: 1080,
+      ...outputFor(p.aspect_ratio, parseInt(p.resolution, 10) || 1080),
       fps: 30,
-      aspect_ratio: "16:9",
+      aspect_ratio: p.aspect_ratio || "16:9",
       video_codec: "h264",
       audio_codec: "aac",
     },
@@ -255,6 +255,8 @@ export const workspaceApi = {
         channel_id: channelId,
         avatar_id: avatarId,
         name: project.project_id,
+        aspect_ratio: project.output.aspect_ratio,
+        resolution: `${Math.min(project.output.width, project.output.height)}p`,
         script: project.scenes.map((s) => s.narration_text).join(" "),
         presenter_target: 0.3,
         expected_duration: project.scenes.reduce((total, scene) => total + (scene.duration_seconds || 0), 0) || 60,

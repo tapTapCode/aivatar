@@ -3,6 +3,7 @@ import math
 from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 from typing import Literal
+from pipeline.render.profile import AspectRatio, Resolution
 
 class ProductionOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -13,8 +14,8 @@ class ProductionOptions(BaseModel):
     words_per_minute: int = Field(default=145, ge=80, le=220)
     scene_seconds: int = Field(default=12, ge=5, le=15)
     presenter_target: float = Field(default=.30, ge=0, le=1)
-    aspect_ratio: Literal["16:9", "9:16", "1:1", "4:5"] = "16:9"
-    resolution: Literal["720p", "1080p"] = "1080p"
+    aspect_ratio: AspectRatio = "16:9"
+    resolution: Resolution = "1080p"
     budget_usd: float = Field(default=50, gt=0, le=1000)
     visual_style: str = Field(default="Cinematic documentary, natural lighting", max_length=1000)
     captions: bool = True

@@ -1,3 +1,5 @@
+import type { deliveryAspects, deliveryTiers } from "./lib/delivery";
+
 export type StudioMode =
   | "avatar"
   | "story"
@@ -12,8 +14,8 @@ export type StudioPreset = {
   copy: string;
   icon: "avatar" | "video" | "image" | "slides" | "spark";
   featured?: boolean;
-  aspect: "16:9" | "9:16" | "1:1" | "4:5";
-  resolution: "720" | "1080";
+  aspect: typeof deliveryAspects[number];
+  resolution: typeof deliveryTiers[number];
   captions: "burned" | "none";
   visualFormat: "PRESENTER" | "SPLIT" | "FULL_VISUAL";
   channelTemplate: string;

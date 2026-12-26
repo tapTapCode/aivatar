@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 import { ChannelStudio } from "./ChannelStudio";
+import { deliveryAspects, deliveryTiers, outputFor } from "../lib/delivery";
 import { BaseTabs } from "./BaseControls";
 import { BasaltBanner } from "./BasaltPrimitives";
 import { ApiError, authApi, loadWorkspace, workspaceApi } from "../lib/api";
@@ -312,16 +313,6 @@ function ProjectCard({ item, onOpen }: { item: VideoJob; onOpen: () => void }) {
       <small>{complete ? "Ready to review" : item.state.replaceAll("_", " ")} · {new Date(item.updated_at).toLocaleDateString()}</small>
     </button>
   );
-}
-
-function outputFor(aspect: string, shortEdge: number) {
-  const sizes: Record<string, { width: number; height: number }> = {
-    "16:9": { width: Math.round((shortEdge * 16) / 9 / 2) * 2, height: shortEdge },
-    "9:16": { width: shortEdge, height: Math.round((shortEdge * 16) / 9 / 2) * 2 },
-    "1:1": { width: shortEdge, height: shortEdge },
-    "4:5": { width: shortEdge, height: Math.round((shortEdge * 5) / 4 / 2) * 2 },
-  };
-  return sizes[aspect];
 }
 
 export function Dashboard({
@@ -707,6 +698,7 @@ function Studio({ preset, media, user, csrfToken, refresh, openVideo, showAlert,
   const [script, setScript] = useState(preset.script);
   const [visualDescription, setVisualDescription] = useState(preset.visualDescription);
   const [aspect, setAspect] = useState(preset.aspect);
+  const [resolution, setResolution] = useState(preset.resolution);
   const [saved, setSaved] = useState<Project | null>(null);
   const [heygenAvatarId, setHeygenAvatarId] = useState("");
   const [heygenAvatarLabel, setHeygenAvatarLabel] = useState("");
@@ -720,6 +712,7 @@ function Studio({ preset, media, user, csrfToken, refresh, openVideo, showAlert,
     setScript(preset.script);
     setVisualDescription(preset.visualDescription);
     setAspect(preset.aspect);
+    setResolution(preset.resolution);
     setSaved(null);
     setHiggsfieldReferenceImage("");
     setHiggsfieldModel("wan/v2.7/image-to-video");
@@ -764,7 +757,7 @@ function Studio({ preset, media, user, csrfToken, refresh, openVideo, showAlert,
       : "";
     const voiceId = String(form.get("heygen_voice_id") || form.get("voice_id") || "provider_voice").trim();
     const now = new Date().toISOString();
-    const dimensions = outputFor(aspect, Number(form.get("resolution")));
+    const dimensions = outputFor(aspect, Number(resolution));
     const consent = [
       { subject_id: voiceId, permission_type: "voice", granted_by: user.email, granted_at: now, evidence_uri: `self-attested:${voiceId}` },
     ];
@@ -880,18 +873,27 @@ function Studio({ preset, media, user, csrfToken, refresh, openVideo, showAlert,
           <label className="field"><span>HeyGen voice ID</span><input name="heygen_voice_id" value={heygenVoiceId} onChange={(event) => setHeygenVoiceId(event.target.value)} placeholder="Leave blank to use the configured HeyGen voice" autoComplete="off" disabled={busy} /></label>
         ) : null}
         <input type="hidden" name="voice_id" value={heygenVoiceId || "provider_voice"} />
+        <div className="control-row">
+          <label className="field"><span>Aspect ratio</span>
+            <select name="aspect" value={aspect} onChange={event => setAspect(event.target.value as StudioPreset["aspect"])}>
+              {deliveryAspects.map(value => <option key={value}>{value}</option>)}
+            </select>
+          </label>
+          <label className="field"><span>Resolution</span>
+            <select name="resolution" value={resolution} onChange={event => setResolution(event.target.value as StudioPreset["resolution"])}>
+              {deliveryTiers.map(value => <option key={value} value={value}>{value}p</option>)}
+            </select>
+          </label>
+        </div>
         {preset.id === "story" ? <>
-          <input type="hidden" name="aspect" value="16:9" />
-          <input type="hidden" name="resolution" value="1080" />
           <input type="hidden" name="captions" value="burned" />
           <input type="hidden" name="require_clean_export" value="on" />
           <div className="export-summary" aria-label="YouTube-ready export settings">
             <div><strong>YouTube-ready export</strong><span>Optimized for direct upload</span></div>
-            <p>1080p · 16:9 · 30 fps · MP4</p>
+            <p>{resolution}p · {aspect} · 30 fps · MP4</p>
             <p>H.264 video · AAC audio · captions inside the safe area · clean export</p>
           </div>
         </> : <>
-          <div className="control-row"><label className="field"><span>Aspect ratio</span><select name="aspect" value={aspect} onChange={(event) => setAspect(event.target.value as StudioPreset["aspect"])}><option>16:9</option><option>9:16</option><option>1:1</option><option>4:5</option></select></label><label className="field"><span>Resolution</span><select name="resolution" defaultValue={preset.resolution}><option value="720">720p</option><option value="1080">1080p</option></select></label></div>
           <label className="field"><span>Captions</span><select name="captions" defaultValue={preset.captions}><option value="burned">Burned-in captions</option><option value="none">None</option></select></label>
           <details className="advanced-settings"><summary>Advanced export settings</summary><label className="rights"><input name="require_clean_export" type="checkbox" defaultChecked /> Require a licensed clean export</label><p className="muted tiny">HeyGen exports the presenter through the official API. A licensed plan is required for a clean MP4.</p></details>
         </>}
@@ -900,7 +902,7 @@ function Studio({ preset, media, user, csrfToken, refresh, openVideo, showAlert,
           {preset.id !== "story" && <button className="btn secondary" type="submit" name="intent" value="save" disabled={blocked}>{busy ? "Working…" : "Save draft"}</button>}
           <button className="btn primary" type="submit" name="intent" value="render" disabled={blocked}><Icon name="spark" />{busy ? "Working…" : "Approve and generate"}</button>
         </div>
-        <p className="muted tiny">{preset.id === "story" ? "Aivatar sends the presenter image and narration to Higgsfield, then assembles the final 1080p story with captions." : "Studio asks for a HeyGen avatar ID, not a still. HeyGen exports the presenter after you approve the script."}</p>
+        <p className="muted tiny">{preset.id === "story" ? "Aivatar sends the presenter image and narration to Higgsfield, then assembles the story with captions." : "Studio asks for a HeyGen avatar ID, not a still. HeyGen exports the presenter after you approve the script."}</p>
       </form>
       <section className="panel preview-panel">
         <h2>Review before you render</h2>
