@@ -20,6 +20,7 @@ from pipeline.providers.fal import FalFluxProvider
 from pipeline.providers.images import FluxKleinProvider
 from pipeline.providers.mock import MockImageProvider, MockVideoProvider
 from pipeline.providers.video import LTXProvider
+from pipeline.providers.seedance import SeedanceProvider
 from pipeline.render.ffmpeg import ffprobe, sha256
 from pipeline.render.graph import project_dirs, render_still_with_motion
 from pipeline.render.media import normalize_video, video_stream
@@ -43,7 +44,12 @@ def _source_contract(scene: Scene, strategy: str, aspect_ratio: str, resolution:
     width, height = dimensions(aspect_ratio, resolution)
     parameters = {"aspect_ratio": aspect_ratio, "resolution": resolution, "fps": DELIVERY_FPS,
                   "delivery_width": width, "delivery_height": height}
-    if strategy == "ltx_video":
+    if strategy == "seedance_2_6" and not mock:
+        kind, provider, model = "video", SeedanceProvider.name, SeedanceProvider.model
+        sizing = SeedanceProvider.parameters(aspect_ratio, resolution, scene.end - scene.start)
+        width, height = sizing["width"], sizing["height"]
+        parameters["request"] = sizing["request"]
+    elif strategy in {"ltx_video", "seedance_2_6"}:
         provider = MockVideoProvider.name if mock else LTXProvider.name
         model = provider if mock else settings.aivatar_ltx_model
         parameters["duration"] = round(scene.end - scene.start, 3)
@@ -223,6 +229,8 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
             strategy = scene.asset_strategy
             cached_strategy = (scene.layout_json or {}).get("cached_strategy") if strategy == "cache" else None
             generation_strategy = cached_strategy or strategy
+            if not mock and options.get("broll_provider") == "seedance_2_6":
+                generation_strategy = "seedance_2_6"
             # Recompute even for a saved cache plan: tier, mock mode or provider may have changed.
             source_kind, provider_name, model, params, key = _source_contract(
                 scene, generation_strategy, aspect_ratio, resolution, mock=mock,
@@ -238,7 +246,13 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
                 _record_cache_hit(db, key)
                 source_provider = f"cache:{cache_hit.metadata.get('provider', provider_name)}"
             else:
-                if source_kind == "video":
+                if provider_name == SeedanceProvider.name:
+                    with resource_limits.reserve("video_gpu"):
+                        provider_result = SeedanceProvider().generate(
+                            scene.visual_prompt, duration, dirs["videos"] / f"scene_{scene.ordinal:03}" / key,
+                            aspect_ratio=aspect_ratio, resolution=resolution,
+                        )
+                elif source_kind == "video":
                     provider = MockVideoProvider() if mock else LTXProvider()
                     with resource_limits.reserve("video_gpu"):
                         provider_result = provider.generate(
@@ -277,6 +291,9 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
 
             stream = video_stream(ffprobe(local_source))
             quality = source_quality(stream, width, height, requested)
+            if provider_name == SeedanceProvider.name:
+                receipt = provider_result.metadata if provider_result else cache_hit.metadata.get("source_quality", {})
+                quality.update(model=model, request_id=receipt.get("request_id"), request=params["request"])
             if source_kind == "image":
                 # Still-image demuxers report a synthetic default frame rate.
                 quality["fps"] = None

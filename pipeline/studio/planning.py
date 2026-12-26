@@ -4,6 +4,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 from typing import Literal
 from pipeline.render.profile import AspectRatio, Resolution
+from pipeline.providers.seedance import SeedanceProvider
 
 class ProductionOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -30,6 +31,7 @@ class ProductionOptions(BaseModel):
     scene_direction_mode: Literal["manual", "assisted"] = "assisted"
     ugc_preset: Literal["standard", "creator_tutorial"] = "standard"
     asset_paths: list[str] = Field(default_factory=list, max_length=12)
+    broll_provider: Literal["default", "seedance_2_6"] = "default"
     mode: Literal["production", "demo"] = "production"
 
     @model_validator(mode="after")
@@ -44,6 +46,16 @@ class ProductionOptions(BaseModel):
         if self.presenter_target > 0 and not self.avatar_id and self.mode != "demo":
             raise ValueError("Choose a character or set presenter coverage to zero")
         return self
+
+
+def seedance_estimate(options: ProductionOptions, scenes: list[dict]) -> float:
+    """Estimate all uncovered B-roll before cache savings or account discounts."""
+    if options.mode != "production" or options.broll_provider != "seedance_2_6":
+        return 0.0
+    visuals = [s for s in scenes if s["type"] != "PRESENTER"][len(options.asset_paths):]
+    return round(sum(SeedanceProvider.estimate(SeedanceProvider.parameters(
+        options.aspect_ratio, options.resolution, s["end"] - s["start"]
+    )["request"]) for s in visuals), 4)
 
 
 def build_plan(options: ProductionOptions, duration: float | None = None) -> dict:

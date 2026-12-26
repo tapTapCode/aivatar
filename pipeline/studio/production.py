@@ -1,12 +1,13 @@
 """One approved job: voice -> timed scenes -> media -> composition -> QC -> export."""
 import json
+import math
 from pathlib import Path
 from sqlalchemy import select, update
 from pipeline.core.config import settings
 from pipeline.core.enums import JobState
 from pipeline.core.services import generate_master_voice
 from pipeline.models.entities import Asset, Avatar, Channel, Job, Scene, RenderHistory, CostEntry, now
-from pipeline.studio.planning import ProductionOptions, build_plan
+from pipeline.studio.planning import ProductionOptions, build_plan, seedance_estimate
 from pipeline.studio.render_billing import render_credits, settle_render
 from pipeline.assets.service import generate_visual_assets
 from pipeline.presenter.service import generate_presenter_for_scene
@@ -120,7 +121,8 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
         for beat in plan["scenes"]:
             db.add(Scene(project_id=project.id, ordinal=beat["ordinal"], start=beat["start"], end=beat["end"],
                          type=beat["type"], visual_prompt=beat["visual_prompt"], motion=beat["motion"],
-                         asset_strategy="presenter_only" if beat["type"] == "PRESENTER" else "flux_motion",
+                         asset_strategy="presenter_only" if beat["type"] == "PRESENTER" else
+                                        ("seedance_2_6" if options.broll_provider == "seedance_2_6" else "flux_motion"),
                          layout_json={"narration": beat["narration"]}))
         project.presenter_actual = plan["presenter_seconds"] / duration
         project.state = "PLANNING"
@@ -137,6 +139,13 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
     visual_scenes = [scene for scene in project.scenes if scene.type != "PRESENTER"]
     missing = {scene.id for scene in visual_scenes[len(options.asset_paths):]}
     if missing:
+        if not demo and options.broll_provider == "seedance_2_6":
+            # Imported narration or manual changes can alter the count after preflight.
+            actual = [{"type": s.type, "start": s.start, "end": s.end} for s in project.scenes]
+            presenter = sum(4 * math.ceil((s.end - s.start) / 60)
+                            for s in project.scenes if s.type != "FULL_VISUAL")
+            if seedance_estimate(options, actual) + presenter > options.budget_usd:
+                raise ValueError("Replanned Seedance and presenter costs exceed the project budget.")
         generate_visual_assets(db, project, mock=demo, scene_ids=missing)
     visuals = {}
     for asset in db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "visual")

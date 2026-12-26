@@ -9,6 +9,7 @@ from pipeline.core.config import settings
 from pipeline.core.diagnostics import diagnostics
 from pipeline.core.services import create_plan, generate_master_voice
 from pipeline.assets.service import plan_visual_assets
+from pipeline.providers.seedance import SeedanceProvider
 from pipeline.models.entities import Channel, Avatar, Project, Scene, Job, CostEntry, RenderHistory, AssetCacheEntry, ProductionRun
 from pipeline.models.schemas import ChannelCreate, AvatarCreate, ProjectCreate, SceneUpdate, VoiceGenerateRequest, PresenterGenerateRequest, PresenterBatchRequest, ScenePreviewRequest, VisualPlanRequest, AssetGenerateRequest, ProjectLockRequest, ProjectUnlockRequest, CleanupRequest, CachePruneRequest
 from pipeline.queue.manager import job_manager
@@ -61,7 +62,12 @@ def providers():
       "voice":[{"id":"ai33","status":"configured" if settings.ai33_api_key and settings.ai33_api_base_url else "not_configured","role":"primary"},{"id":"69labs","status":"configured" if settings.sixty_nine_labs_api_key and settings.sixty_nine_labs_api_base_url else "not_configured","role":"alternate"},{"id":"imported_audio","status":"ready","role":"local"},{"id":"mock_voice","status":"ready","role":"development"}],
       "presenter":[{"id":"authorized_higgsfield","status":"configured" if settings.higgsfield_api_key else "not_configured","role":"primary","model":settings.higgsfield_model},{"id":"authorized_heygen","status":"configured" if settings.heygen_api_key else "not_configured","role":"fallback","api_mode":settings.heygen_api_mode},{"id":"musetalk_fallback","status":"remote_worker_required","role":"fallback"},{"id":"manual_presenter_import","status":"ready","role":"fallback"},{"id":"mock_presenter","status":"ready","role":"development"}],
       "images":[{"id":"fal_flux","status":"configured" if settings.fal_api_key else "configuration_required","model_family":settings.fal_model},{"id":"flux_klein","status":"configured" if settings.runpod_api_key and settings.runpod_flux_endpoint_id and settings.r2_account_id else "configuration_required","model_family":settings.aivatar_flux_model},{"id":"mock_image","status":"ready"}],
-      "video":[{"id":"ltx_2_3","status":"configured" if settings.runpod_api_key and settings.runpod_ltx_endpoint_id and settings.r2_account_id else "configuration_required","model_family":settings.aivatar_ltx_model,"checkpoint":settings.aivatar_ltx_checkpoint},{"id":"mock_video","status":"ready"}],
+      "video":[
+          {"id":"ltx_2_3","status":"configured" if settings.runpod_api_key and settings.runpod_ltx_endpoint_id and settings.r2_account_id else "configuration_required","model_family":settings.aivatar_ltx_model,"checkpoint":settings.aivatar_ltx_checkpoint},
+          {"id": SeedanceProvider.name, "status": "configured" if settings.higgsfield_api_key else "configuration_required",
+           "model_family": SeedanceProvider.model, "role": "broll"},
+          {"id":"mock_video","status":"ready"},
+      ],
     }
 
 
@@ -76,6 +82,7 @@ def infrastructure():
         "higgsfield": {
             "configured": bool(settings.higgsfield_api_key),
             "model": settings.higgsfield_model,
+            "broll_model": SeedanceProvider.model,
             "api_base_url": settings.higgsfield_api_base_url,
             "selected_presenter_provider": settings.aivatar_presenter_provider,
         },
