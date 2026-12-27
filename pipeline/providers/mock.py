@@ -21,8 +21,10 @@ class MockPresenterProvider(PresenterProvider):
     name = "mock_presenter"
     def generate(self, audio_path: Path, duration: float, output_dir: Path, **kwargs) -> ProviderResult:
         output_dir.mkdir(parents=True, exist_ok=True)
-        out = output_dir / "presenter.mp4"
-        run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size=960x1080:rate=30:duration={duration}", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(out)])
+        scene_id = kwargs.get("scene_id")
+        out = output_dir / (f"presenter_{scene_id}.mp4" if scene_id else "presenter.mp4")
+        width, height, fps = int(kwargs.get("width", 1920)), int(kwargs.get("height", 1080)), int(kwargs.get("fps", 30))
+        run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate={fps}:duration={duration}", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(out)])
         return ProviderResult(out, duration, self.name)
 
 class MockImageProvider(ImageProvider):
@@ -30,7 +32,8 @@ class MockImageProvider(ImageProvider):
     def generate(self, prompt: str, output_dir: Path, **kwargs) -> ProviderResult:
         output_dir.mkdir(parents=True, exist_ok=True)
         out = output_dir / "image.png"
-        run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x16213e:s=1920x1080", "-frames:v", "1", str(out)])
+        width, height = int(kwargs.get("width", 1920)), int(kwargs.get("height", 1080))
+        run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c=0x16213e:s={width}x{height}", "-frames:v", "1", str(out)])
         return ProviderResult(out, 0.0, self.name)
 
 class MockVideoProvider(VideoProvider):
@@ -38,5 +41,6 @@ class MockVideoProvider(VideoProvider):
     def generate(self, prompt: str, duration: float, output_dir: Path, **kwargs) -> ProviderResult:
         output_dir.mkdir(parents=True, exist_ok=True)
         out = output_dir / "video.mp4"
-        run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc=size=1920x1080:rate=30:duration={duration}", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(out)])
+        width, height, fps = int(kwargs.get("width", 1920)), int(kwargs.get("height", 1080)), int(kwargs.get("fps", 30))
+        run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc=size={width}x{height}:rate={fps}:duration={duration}", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(out)])
         return ProviderResult(out, duration, self.name)

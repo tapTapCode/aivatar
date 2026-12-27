@@ -1,7 +1,10 @@
 """Deterministic, inspectable planning. No paid calls and no script rewriting."""
 import math
+from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 from typing import Literal
+from pipeline.render.profile import AspectRatio, Resolution
+from pipeline.providers.seedance import SeedanceProvider
 
 class ProductionOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -12,8 +15,8 @@ class ProductionOptions(BaseModel):
     words_per_minute: int = Field(default=145, ge=80, le=220)
     scene_seconds: int = Field(default=12, ge=5, le=15)
     presenter_target: float = Field(default=.30, ge=0, le=1)
-    aspect_ratio: Literal["16:9", "9:16", "1:1", "4:5"] = "16:9"
-    resolution: Literal["720p", "1080p"] = "1080p"
+    aspect_ratio: AspectRatio = "16:9"
+    resolution: Resolution = "1080p"
     budget_usd: float = Field(default=50, gt=0, le=1000)
     visual_style: str = Field(default="Cinematic documentary, natural lighting", max_length=1000)
     captions: bool = True
@@ -26,6 +29,9 @@ class ProductionOptions(BaseModel):
     music_mood: str = Field(default="calm documentary", min_length=2, max_length=120)
     transition_style: Literal["cut", "crossfade", "fade", "wipeleft", "slideright"] = "crossfade"
     scene_direction_mode: Literal["manual", "assisted"] = "assisted"
+    ugc_preset: Literal["standard", "creator_tutorial"] = "standard"
+    asset_paths: list[str] = Field(default_factory=list, max_length=12)
+    broll_provider: Literal["default", "seedance_2_6"] = "default"
     mode: Literal["production", "demo"] = "production"
 
     @model_validator(mode="after")
@@ -34,11 +40,22 @@ class ProductionOptions(BaseModel):
         self.script = self.script.strip()
         if not self.name or not self.script:
             raise ValueError("A title and non-empty script are required")
+        self.asset_paths = [str(Path(path).resolve()) for path in self.asset_paths if str(path).strip()]
         if len(self.script.split()) / self.words_per_minute * 60 > 7200:
             raise ValueError("Split scripts longer than two hours into separate productions")
         if self.presenter_target > 0 and not self.avatar_id and self.mode != "demo":
             raise ValueError("Choose a character or set presenter coverage to zero")
         return self
+
+
+def seedance_estimate(options: ProductionOptions, scenes: list[dict]) -> float:
+    """Estimate all uncovered B-roll before cache savings or account discounts."""
+    if options.mode != "production" or options.broll_provider != "seedance_2_6":
+        return 0.0
+    visuals = [s for s in scenes if s["type"] != "PRESENTER"][len(options.asset_paths):]
+    return round(sum(SeedanceProvider.estimate(SeedanceProvider.parameters(
+        options.aspect_ratio, options.resolution, s["end"] - s["start"]
+    )["request"]) for s in visuals), 4)
 
 
 def build_plan(options: ProductionOptions, duration: float | None = None) -> dict:

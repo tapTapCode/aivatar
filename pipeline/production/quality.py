@@ -21,6 +21,8 @@ def production_qc(path: Path, expected_duration: float, width: int = 1920, heigh
     decoding the entire final twice merely to validate obvious failures.
     """
     base = qc_final(path, expected_duration, width=width, height=height, tolerance=0.50)
+    if not base["ok"]:
+        return base
     errors = list(base["errors"])
     sample_seconds = min(expected_duration, 30.0)
 

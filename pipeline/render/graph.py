@@ -7,7 +7,12 @@ from pathlib import Path
 from pipeline.alignment.timestamps import align_script_heuristic, caption_segments, save_timestamps
 from pipeline.director.timeline import PlannedScene, serialize_timeline
 from pipeline.providers.mock import MockVoiceProvider
-from pipeline.render.ffmpeg import ffprobe, run, sha256, write_caption_segments
+from pipeline.render.ffmpeg import run, sha256, write_caption_segments
+from pipeline.render.media import delivery_qc
+from pipeline.render.profile import (
+    DELIVERY_CRF, DELIVERY_ENCODER, DELIVERY_FPS, DELIVERY_PIXEL_FORMAT, DELIVERY_PRESET,
+    DELIVERY_SAMPLE_ASPECT_RATIO, DELIVERY_TIMESCALE,
+)
 
 PALETTE = ["0x0b1220", "0x16213e", "0x243b55", "0x1f2937", "0x334155", "0x111827"]
 
@@ -22,74 +27,89 @@ def project_dirs(workspace: Path, project_id: str) -> dict[str, Path]:
     return dirs
 
 
-def render_scene(scene: PlannedScene, output: Path, width: int = 1920, height: int = 1080, fps: int = 30) -> Path:
+def render_scene(scene: PlannedScene, output: Path, width: int = 1920, height: int = 1080,
+                 fps: int = DELIVERY_FPS) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
-    duration = scene.duration
+    frames = max(1, round(scene.end * fps) - round(scene.start * fps))
     prompt_path = output.with_suffix(".txt")
     prompt_path.write_text("\n".join(textwrap.wrap(scene.visual_prompt, width=38)), encoding="utf-8")
     prompt_arg = str(prompt_path).replace("\\", "/").replace(":", "\\:")
     text_overlay = f"drawtext=textfile='{prompt_arg}':fontcolor=white:fontsize=42:line_spacing=12:x=90:y=(h-text_h)/2:box=1:boxcolor=black@0.38:boxborderw=28"
     if scene.type == "SPLIT":
-        filter_complex = (
-            f"color=c={PALETTE[scene.ordinal % len(PALETTE)]}:s={width}x{height}:r={fps}:d={duration}[bg];"
-            f"color=c=0x1e293b:s={width//2}x{height}:r={fps}:d={duration}[p];"
-            f"[bg][p]overlay=0:0,drawbox=x={width//2}:y=0:w={width//2}:h={height}:color=0x1e40af@0.35:t=fill,{text_overlay}"
-        )
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:r={fps}:d={duration}", "-filter_complex", filter_complex, "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", str(output)]
+        source = f"color=c={PALETTE[scene.ordinal % len(PALETTE)]}:s={width}x{height}:r={fps}"
+        effect = (f"drawbox=x=0:y=0:w={width//2}:h={height}:color=0x1e293b:t=fill,"
+                  f"drawbox=x={width//2}:y=0:w={width//2}:h={height}:color=0x1e40af@0.35:t=fill,{text_overlay}")
     elif scene.type == "PRESENTER":
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate={fps}:duration={duration}", "-vf", "drawbox=x=0:y=0:w=iw:h=90:color=0x0b1220@0.85:t=fill", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", str(output)]
+        source = f"testsrc2=size={width}x{height}:rate={fps}"
+        effect = "drawbox=x=0:y=0:w=iw:h=90:color=0x0b1220@0.85:t=fill"
     else:
-        color = PALETTE[(scene.ordinal - 1) % len(PALETTE)]
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c={color}:s={width}x{height}:r={fps}:d={duration}", "-vf", f"drawgrid=width=120:height=120:thickness=1:color=white@0.08,{text_overlay}", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", str(output)]
-    run(cmd)
+        source = f"color=c={PALETTE[(scene.ordinal - 1) % len(PALETTE)]}:s={width}x{height}:r={fps}"
+        effect = f"drawgrid=width=120:height=120:thickness=1:color=white@0.08,{text_overlay}"
+    run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", source,
+         "-vf", f"{effect},setsar={DELIVERY_SAMPLE_ASPECT_RATIO}", "-frames:v", str(frames), "-an",
+         "-c:v", DELIVERY_ENCODER, "-preset", DELIVERY_PRESET, "-crf", str(DELIVERY_CRF),
+         "-pix_fmt", DELIVERY_PIXEL_FORMAT, "-video_track_timescale", str(DELIVERY_TIMESCALE), str(output)])
     return output
 
 
-def render_still_with_motion(image: Path, output: Path, duration: float, motion: str, width: int = 1920, height: int = 1080, fps: int = 30, preset: str = "medium") -> Path:
+def render_still_with_motion(image: Path, output: Path, duration: float, motion: str, width: int = 1920, height: int = 1080, fps: int = DELIVERY_FPS, preset: str = DELIVERY_PRESET) -> Path:
     from pipeline.render.motion import image_motion_filter
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    filter_chain = image_motion_filter(motion, width, height, fps, duration)
+    filter_chain = f"{image_motion_filter(motion, width, height, fps, duration)},setsar={DELIVERY_SAMPLE_ASPECT_RATIO}"
     run([
         "ffmpeg", "-y", "-loglevel", "error", "-loop", "1", "-i", str(image),
-        "-vf", filter_chain, "-t", f"{duration:.3f}", "-an", "-c:v", "libx264",
-        "-preset", preset, "-crf", "20", "-pix_fmt", "yuv420p", str(output),
+        "-vf", filter_chain, "-t", f"{duration:.3f}", "-an", "-c:v", DELIVERY_ENCODER,
+        "-preset", preset, "-crf", str(DELIVERY_CRF), "-pix_fmt", DELIVERY_PIXEL_FORMAT,
+        "-video_track_timescale", str(DELIVERY_TIMESCALE), str(output),
     ])
     return output
 
 
+def concat_video(clips: list[Path], output: Path) -> Path:
+    """Join conformed, silent scenes without rounding boundaries to MP4 milliseconds."""
+    if not clips:
+        raise ValueError("No video scenes to assemble")
+    descriptions = []
+    entries = []
+    for clip in clips:
+        probe = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_data_hash", "sha256",
+                     "-show_entries", "stream=codec_name,extradata_hash,has_b_frames,time_base,nb_frames",
+                     "-of", "json", str(clip)])
+        stream = json.loads(probe.stdout)["streams"][0]
+        frames = int(stream.pop("nb_frames"))
+        descriptions.append(stream)
+        escaped = str(clip.resolve()).replace("'", "'\\''")
+        entries.extend([f"file '{escaped}'", f"duration {frames / DELIVERY_FPS:.9f}"])
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if all(description == descriptions[0] for description in descriptions):
+        concat = output.with_suffix(".ffconcat")
+        concat.write_text("\n".join(entries), encoding="utf-8")
+        cmd += ["-f", "concat", "-safe", "0", "-i", str(concat), "-map", "0:v:0", "-c:v", "copy"]
+    else:
+        # Mixing encoder configurations can leave non-monotonic decode timestamps on stream copy.
+        for path in clips:
+            cmd += ["-i", str(path)]
+        inputs = "".join(f"[{i}:v]" for i in range(len(clips)))
+        cmd += ["-filter_complex", f"{inputs}concat=n={len(clips)}:v=1:a=0[v]", "-map", "[v]",
+                "-c:v", DELIVERY_ENCODER, "-crf", str(DELIVERY_CRF), "-preset", DELIVERY_PRESET,
+                "-pix_fmt", DELIVERY_PIXEL_FORMAT, "-r", str(DELIVERY_FPS)]
+    run([*cmd, "-an", "-video_track_timescale", str(DELIVERY_TIMESCALE), str(output)])
+    return output
+
+
 def qc_final(path: Path, expected_duration: float, width: int = 1920, height: int = 1080, tolerance: float = 0.30) -> dict:
-    data = ffprobe(path)
-    streams = data.get("streams", [])
-    video = next((s for s in streams if s.get("codec_type") == "video"), None)
-    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    subtitle = next((s for s in streams if s.get("codec_type") == "subtitle"), None)
-    duration = float(data["format"]["duration"])
-    errors: list[str] = []
-    if not video:
-        errors.append("missing video stream")
-    if not audio:
-        errors.append("missing audio stream")
-    if video and (int(video.get("width", 0)) != width or int(video.get("height", 0)) != height):
-        errors.append("wrong resolution")
-    if abs(duration - expected_duration) > tolerance:
-        errors.append(f"duration mismatch: {duration:.3f}s")
-    if path.stat().st_size < 100_000:
-        errors.append("output suspiciously small")
-    return {
-        "ok": not errors,
-        "errors": errors,
-        "duration": duration,
-        "width": video.get("width") if video else None,
-        "height": video.get("height") if video else None,
-        "video_codec": video.get("codec_name") if video else None,
-        "audio_codec": audio.get("codec_name") if audio else None,
-        "subtitle_codec": subtitle.get("codec_name") if subtitle else None,
-        "size_bytes": path.stat().st_size,
-    }
+    try:
+        measured = delivery_qc(path, width, height, expected_duration, tolerance=tolerance)
+    except ValueError as exc:
+        return {"ok": False, "errors": [str(exc)]}
+    return {**measured, "ok": True, "errors": []}
 
 
-def render_mock_project(workspace: Path, project_id: str, script: str, scenes: list[PlannedScene], duration: float, force: bool = False) -> dict:
+def render_mock_project(workspace: Path, project_id: str, script: str, scenes: list[PlannedScene], duration: float,
+                        force: bool = False, *, width: int = 1920, height: int = 1080) -> dict:
     dirs = project_dirs(workspace, project_id)
     (dirs["base"] / "script.txt").write_text(script, encoding="utf-8")
     timeline = serialize_timeline(scenes, duration)
@@ -107,18 +127,15 @@ def render_mock_project(workspace: Path, project_id: str, script: str, scenes: l
 
     rendered: list[Path] = []
     for scene in scenes:
-        out = dirs["render"] / f"scene_{scene.ordinal:03}.mp4"
+        out = dirs["render"] / f"scene_{scene.ordinal:03}_{width}x{height}_{DELIVERY_FPS}fps.mp4"
         if force or not out.exists():
-            render_scene(scene, out)
+            render_scene(scene, out, width, height)
         rendered.append(out)
 
-    concat_file = dirs["render"] / "concat.txt"
-    concat_file.write_text("\n".join(f"file '{path.resolve()}'" for path in rendered), encoding="utf-8")
-    visual = dirs["render"] / "timeline_video.mp4"
-    run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", str(visual)])
+    visual = concat_video(rendered, dirs["render"] / "timeline_video.mp4")
     final = dirs["base"] / "final.mp4"
-    run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(visual), "-i", str(voice.path), "-i", str(srt), "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-c:s", "mov_text", "-metadata:s:s:0", "language=eng", "-shortest", str(final)])
-    qc = qc_final(final, duration)
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(visual), "-i", str(voice.path), "-i", str(srt), "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-c:s", "mov_text", "-metadata:s:s:0", "language=eng", str(final)])
+    qc = qc_final(final, duration, width, height)
     manifest = {
         "project_id": project_id,
         "mode": "mock",

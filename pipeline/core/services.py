@@ -9,7 +9,9 @@ from pipeline.core.state_machine import require_transition
 from pipeline.director.timeline import plan_timeline, presenter_percentage, PlannedScene
 from pipeline.models.entities import Channel, Avatar, Project, Scene, Asset, CostEntry, RenderHistory
 from pipeline.assets.service import generate_visual_assets
-from pipeline.render.graph import project_dirs, render_mock_project, render_scene
+from pipeline.render.graph import concat_video, project_dirs, render_mock_project
+from pipeline.render.media import delivery_qc
+from pipeline.render.profile import DELIVERY_FPS, DELIVERY_TIMESCALE, dimensions, scene_duration
 from pipeline.render.composite import compose_presenter_scene
 from pipeline.render.ffmpeg import run
 from pipeline.presenter.service import generate_presenter_scenes
@@ -56,7 +58,9 @@ def run_mock_render(db: Session, project: Project) -> dict:
     planned=[PlannedScene(s.ordinal,s.start,s.end,s.type,s.visual_prompt,s.motion) for s in project.scenes]
     try:
         with measure_run(db, project, "mock_render", {"mode": "mock"}) as production_run:
-            manifest=render_mock_project(settings.aivatar_workspace, project.id, project.script, planned, project.expected_duration)
+            width, height = dimensions(project.aspect_ratio, project.resolution)
+            manifest = render_mock_project(settings.aivatar_workspace, project.id, project.script, planned,
+                                           project.expected_duration, width=width, height=height)
             transition(db, project, ProjectState.QUALITY_CHECK)
             project.final_duration=manifest["qc"]["duration"]
             project.actual_cost_usd=0.0
@@ -64,7 +68,7 @@ def run_mock_render(db: Session, project: Project) -> dict:
             project.error=None
             production_run.storage_bytes=directory_size(settings.aivatar_workspace / "projects" / project.id)
             db.add(CostEntry(project_id=project.id, provider="mock", asset_type="final_video", estimated_cost_usd=0, actual_cost_usd=0, metadata_json={"mode":"mock"}))
-            db.add(RenderHistory(project_id=project.id, output_path=str(final), duration=manifest["qc"]["duration"], width=manifest["qc"]["width"], height=manifest["qc"]["height"], fps=30.0, qc_json=manifest["qc"]))
+            db.add(RenderHistory(project_id=project.id, output_path=str(final), duration=manifest["qc"]["duration"], width=manifest["qc"]["width"], height=manifest["qc"]["height"], fps=DELIVERY_FPS, qc_json=manifest["qc"]))
             db.commit(); db.refresh(project)
             transition(db, project, ProjectState.COMPLETED)
         return manifest
@@ -77,6 +81,7 @@ def run_authorized_presenter_render(db: Session, project: Project, *, force: boo
     """Generate a real authorized presenter video through the configured provider."""
     if not project.avatar_id:
         raise ValueError("Project has no selected presenter avatar")
+    width, height = dimensions(project.aspect_ratio, project.resolution)
     avatar = db.get(Avatar, project.avatar_id)
     voice_provider_name = avatar.voice_provider if avatar and avatar.voice_provider in {"ai33", "69labs", "imported_audio", "mock_voice"} else "ai33"
     voice_id = avatar.voice_id if avatar else None
@@ -120,7 +125,7 @@ def run_authorized_presenter_render(db: Session, project: Project, *, force: boo
                 raise ValueError("Real supporting-visual generation is unavailable; configure FAL_API_KEY. Mock visual panels are disabled for presenter exports.")
             # fal.ai handles still-image generation; do not plan LTX video scenes on this path.
             from pipeline.assets.service import plan_visual_assets
-            plan_visual_assets(db, project, max_ltx_scenes=0)
+            plan_visual_assets(db, project, max_ltx_scenes=0, mock=False)
         else:
             missing_visual_config = [
                 name for name, value in {
@@ -144,7 +149,7 @@ def run_authorized_presenter_render(db: Session, project: Project, *, force: boo
             for asset in db.scalars(
                 select(Asset)
                 .where(Asset.project_id == project.id, Asset.kind == "visual")
-                .order_by(Asset.created_at.desc())
+                .order_by(Asset.created_at)
             ).all()
             if asset.scene_id and Path(asset.path).exists()
         }
@@ -161,13 +166,6 @@ def run_authorized_presenter_render(db: Session, project: Project, *, force: boo
     rendered: list[Path] = []
     for scene in project.scenes:
         presenter = by_scene.get(scene.id)
-        planned = PlannedScene(
-            ordinal=scene.ordinal,
-            start=scene.start,
-            end=scene.end,
-            type=scene.type,
-            visual_prompt=scene.visual_prompt or f"Scene {scene.ordinal}",
-        )
         visual = None
         if scene.type != "PRESENTER":
             visual = visual_assets.get(scene.id)
@@ -179,22 +177,26 @@ def run_authorized_presenter_render(db: Session, project: Project, *, force: boo
             rendered.append(visual)
             continue
         output = dirs["render"] / f"real_scene_{scene.ordinal:03}.mp4"
-        compose_presenter_scene(scene.type, presenter, visual, output, scene.end - scene.start)
+        layout = {"presenter_side": scene.presenter_position, **(scene.layout_json or {})}
+        compose_presenter_scene(scene.type, presenter, visual, output, scene_duration(scene.start, scene.end),
+                                layout, width=width, height=height, fps=DELIVERY_FPS)
         rendered.append(output)
-    concat = dirs["render"] / "real_concat.txt"
-    concat.write_text("\n".join(f"file '{path.resolve()}'" for path in rendered), encoding="utf-8")
-    visual = dirs["render"] / "real_timeline.mp4"
-    run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(concat), "-c", "copy", str(visual)])
+    visual = concat_video(rendered, dirs["render"] / "real_timeline.mp4")
     final = dirs["base"] / "real_final.mp4"
     master = db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "master_audio").order_by(Asset.created_at.desc())).first()
     if not master:
         raise ValueError("Presenter render has no master audio")
-    run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(visual), "-i", master.path, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest", str(final)])
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(visual), "-i", master.path,
+         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-video_track_timescale", str(DELIVERY_TIMESCALE),
+         "-c:a", "aac", str(final)])
+    qc = delivery_qc(final, width, height, master.duration or project.expected_duration)
     project.state = ProjectState.COMPLETED.value
-    project.final_duration = sum(scene.end - scene.start for scene in project.scenes)
+    project.final_duration = qc["duration"]
     project.error = None
     provider_name = avatar.presenter_provider if avatar else settings.aivatar_presenter_provider
-    db.add(RenderHistory(project_id=project.id, output_path=str(final), duration=project.final_duration, width=1920, height=1080, fps=30, qc_json={"mode": provider_name, "voice_provider": voice_provider_name}))
+    db.add(RenderHistory(project_id=project.id, output_path=str(final), duration=project.final_duration,
+                         width=width, height=height, fps=DELIVERY_FPS,
+                         qc_json={**qc, "mode": provider_name, "voice_provider": voice_provider_name}))
     db.commit()
     return {"final": str(final), "mode": provider_name, "duration": project.final_duration}
 

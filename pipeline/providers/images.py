@@ -12,6 +12,12 @@ from pipeline.storage.r2 import R2Storage
 class FluxKleinProvider(ImageProvider):
     name = "flux_klein"
 
+    @staticmethod
+    def request_dimensions(width: int, height: int) -> tuple[int, int]:
+        # Flux2KleinPipeline packs 2x2 latents with an 8x VAE scale. Round
+        # up to the 16px grid to avoid a model-side truncation and upscale.
+        return ((width + 15) // 16) * 16, ((height + 15) // 16) * 16
+
     @property
     def model_family(self) -> str:
         return settings.aivatar_flux_model
@@ -36,13 +42,14 @@ class FluxKleinProvider(ImageProvider):
             raise ProviderUnavailable("R2 must be configured for remote FLUX asset persistence")
         key = r2.project_key(project_id, "images", filename)
         client = RunPodServerlessClient(settings.runpod_api_key, settings.runpod_base_url)
+        width, height = self.request_dimensions(int(kwargs.get("width", 1280)), int(kwargs.get("height", 720)))
         result = client.run(
             endpoint_id,
             {
                 "prompt": prompt,
                 "model_id": self.model_family,
-                "width": int(kwargs.get("width", 1280)),
-                "height": int(kwargs.get("height", 720)),
+                "width": width,
+                "height": height,
                 "steps": int(kwargs.get("steps", 4)),
                 "guidance_scale": float(kwargs.get("guidance_scale", 1.0)),
                 "seed": int(kwargs.get("seed", 0)),

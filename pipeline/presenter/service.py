@@ -12,8 +12,10 @@ from pipeline.core.credit_guard import assert_project_budget
 from pipeline.models.entities import Asset, Avatar, CostEntry, Project, Scene
 from pipeline.providers.base import ProviderUnavailable
 from pipeline.providers.registry import presenter_provider
-from pipeline.render.ffmpeg import sha256
+from pipeline.render.ffmpeg import ffprobe, sha256
 from pipeline.render.graph import project_dirs
+from pipeline.render.media import video_stream
+from pipeline.render.profile import DELIVERY_FPS, dimensions, source_quality
 
 PRESENTER_SCENE_TYPES = {"PRESENTER", "SPLIT", "PIP"}
 
@@ -52,6 +54,21 @@ def _provider_attempts(primary: str, allow_fallback: bool) -> list[str]:
     return attempts
 
 
+def _measure_clip(path: Path, width: int, height: int, metadata: dict) -> dict:
+    # Manual imports are already conformed, so keep their original measurements.
+    previous = metadata.get("source_quality")
+    if previous and previous.get("delivery") == [width, height]:
+        return previous
+    if previous:
+        stream = {"width": previous["width"], "height": previous["height"], "avg_frame_rate": previous["fps"]}
+    else:
+        try:
+            stream = video_stream(ffprobe(path))
+        except ValueError as exc:
+            raise ProviderUnavailable("Presenter media requires a video stream") from exc
+    return source_quality(stream, width, height, metadata.get("requested_dimensions"))
+
+
 def generate_presenter_for_scene(
     db: Session,
     project: Project,
@@ -64,10 +81,16 @@ def generate_presenter_for_scene(
 ) -> dict[str, Any]:
     if scene.type not in PRESENTER_SCENE_TYPES:
         raise ValueError(f"Scene {scene.ordinal} ({scene.type}) does not contain a presenter")
+    width, height = dimensions(project.aspect_ratio, project.resolution)
     existing = _existing_presenter(db, project.id, scene.id)
     if existing and (existing.locked or scene.locked) and force:
         raise ValueError("Scene or presenter asset is locked; unlock it before regeneration")
     if existing and Path(existing.path).exists() and not force:
+        metadata = existing.metadata_json or {}
+        quality = _measure_clip(Path(existing.path), width, height, metadata)
+        if metadata.get("source_quality") != quality:
+            existing.metadata_json = {**metadata, "source_quality": quality}
+            db.commit()
         return {
             "scene_id": scene.id,
             "provider": existing.provider,
@@ -75,6 +98,7 @@ def generate_presenter_for_scene(
             "duration": existing.duration,
             "reused": True,
             "metadata": existing.metadata_json,
+            "source_quality": quality,
         }
 
     avatar: Avatar | None = db.get(Avatar, project.avatar_id) if project.avatar_id else None
@@ -101,6 +125,9 @@ def generate_presenter_for_scene(
                     project,
                     scene.end - scene.start,
                 )
+            character_settings = (avatar.settings_json if avatar else {}) or {}
+            motion_profile = character_settings.get("higgsfield_motion_prompt") or "Natural front-facing presenter speaking to camera with realistic blinking, subtle head movement, natural hair motion, and accurate lip synchronization."
+            scene_motion = scene.motion.replace("_", " ") if scene.motion else "subtle natural movement"
             result = provider.generate(
                 segment_path,
                 scene.end - scene.start,
@@ -112,10 +139,17 @@ def generate_presenter_for_scene(
                 source_path=manual_clip_path,
                 resolution=project.resolution,
                 aspect_ratio=project.aspect_ratio,
+                width=width,
+                height=height,
+                fps=DELIVERY_FPS,
                 title=f"{project.name} / scene {scene.ordinal}",
-                prompt=((avatar.settings_json if avatar else {}) or {}).get("higgsfield_motion_prompt") or "Natural front-facing presenter speaking to camera with realistic blinking, subtle head movement, natural hair motion, and accurate lip synchronization.",
-                model=((avatar.settings_json if avatar else {}) or {}).get("higgsfield_model"),
+                prompt=f"{motion_profile} Scene movement: {scene_motion}. Preserve the same face, hair, clothing, framing, and identity across scenes. Keep the mouth aligned to the supplied speech audio.",
+                model=character_settings.get("higgsfield_model"),
             )
+            metadata = dict(result.metadata or {})
+            if candidate == "mock_presenter":
+                metadata["requested_dimensions"] = [width, height]
+            metadata["source_quality"] = _measure_clip(result.path, width, height, metadata)
             if estimated_cost is not None and result.estimated_cost_usd <= 0:
                 result.estimated_cost_usd = estimated_cost
             resolved_provider = candidate
@@ -132,7 +166,7 @@ def generate_presenter_for_scene(
     if existing and not existing.locked:
         db.delete(existing)
     metadata = {
-        **(result.metadata or {}),
+        **metadata,
         "master_start": scene.start,
         "master_end": scene.end,
         "segment_audio": str(segment_path),
@@ -175,6 +209,7 @@ def generate_presenter_for_scene(
         "duration": result.duration,
         "reused": False,
         "metadata": metadata,
+        "source_quality": metadata["source_quality"],
     }
 
 

@@ -6,6 +6,7 @@ and the final silent clip is persisted to Cloudflare R2 for Aivatar's master-aud
 """
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import tempfile
@@ -47,13 +48,14 @@ def _models() -> tuple[Path, Path, Path]:
 
 
 def _snap_dimension(value: int) -> int:
-    return max(256, int(round(value / 32.0)) * 32)
+    # Distilled generation uses a 32-pixel grid at half the output size.
+    return max(256, ((value + 63) // 64) * 64)
 
 
 def _snap_frames(duration: float, fps: float) -> int:
-    target = max(9, int(round(duration * fps)))
+    target = max(9, math.ceil(duration * fps))
     # LTX uses the 8k+1 frame convention.
-    return max(9, int(round((target - 1) / 8.0)) * 8 + 1)
+    return ((target - 1 + 7) // 8) * 8 + 1
 
 
 def _run(command: list[str], *, cwd: str = "/opt/LTX-2") -> None:

@@ -12,6 +12,7 @@ def test_provider_boundary():
         data=client.get("/providers").json()
         assert any(x["id"]=="authorized_heygen" for x in data["presenter"])
         assert any(x["id"]=="flux_klein" for x in data["images"])
+        assert any(x["id"] == "higgsfield_seedance_2_6" for x in data["video"])
 
 def test_generate_mock_voice_and_timestamps():
     with TestClient(app) as client:

@@ -13,8 +13,11 @@ from pipeline.core.config import settings
 from pipeline.models.entities import Channel, Avatar, Project, Job, RenderHistory, CostEntry
 from pipeline.storage.db import get_db
 from pipeline.models.schemas import AvatarCreate
-from pipeline.studio.planning import ProductionOptions, build_plan
-from pipeline.studio.commercial import router as commercial_router, commercial_status
+from pipeline.product import ConsentStatus, Niche, ProductionMode, profile_catalog
+from pipeline.studio.planning import ProductionOptions, build_plan, seedance_estimate
+from pipeline.studio.commercial import router as commercial_router, commercial_status, ensure_workspace
+from pipeline.studio.credits import bucket_balances
+from pipeline.studio.render_billing import render_credits
 
 router = APIRouter(prefix="/studio", tags=["Channel Studio"])
 _submission_lock = Lock()
@@ -33,11 +36,15 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
     if options.avatar_id and (not avatar or avatar.channel_id != channel.id):
         raise HTTPException(422, "Choose a character belonging to this channel")
     plan = build_plan(options)
+    video_estimate = seedance_estimate(options, plan["scenes"])
     blockers, warnings = [], []
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         blockers.append("Install FFmpeg and ffprobe on the machine running Aivatar.")
     if options.music_path and not Path(options.music_path).is_file():
         blockers.append("The selected music file is missing on the Aivatar machine.")
+    for asset_path in options.asset_paths:
+        if not Path(asset_path).is_file():
+            blockers.append(f"The supporting asset is missing: {Path(asset_path).name}")
     if options.mode == "demo":
         warnings.append("Demo renders use test patterns and a tone, not AI speech or realistic characters. No provider calls.")
     else:
@@ -46,12 +53,15 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
                 blockers.append("The narration file is missing.")
         else:
             voice = avatar.voice_provider if avatar else (channel.settings_json or {}).get("voice_provider", "ai33")
+            if avatar and avatar.voice_consent_status != ConsentStatus.CONFIRMED:
+                blockers.append("Confirm permission to use this character's voice before generating narration.")
             voice_ready = {"ai33": bool(settings.ai33_api_key and settings.ai33_api_base_url),
                            "69labs": bool(settings.sixty_nine_labs_api_key and settings.sixty_nine_labs_api_base_url)}
             if not voice_ready.get(voice):
                 blockers.append(f"Configure {voice} speech credentials and endpoint, or upload narration.")
         if plan["presenter_seconds"] > 0 and avatar:
-            if not (avatar.settings_json or {}).get("consent_confirmed"):
+            if (avatar.likeness_consent_status != ConsentStatus.CONFIRMED
+                    or avatar.voice_consent_status != ConsentStatus.CONFIRMED):
                 blockers.append("Save the character with permission to use its likeness and voice confirmed.")
             if avatar.presenter_provider == "authorized_heygen":
                 if not settings.heygen_api_key or not avatar.provider_avatar_id:
@@ -63,22 +73,36 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
                     blockers.append("Upload a character reference image.")
             else:
                 blockers.append("Automatic production currently supports HeyGen or Higgsfield presenters.")
-        if any(s["type"] != "PRESENTER" for s in plan["scenes"]):
-            if settings.aivatar_image_provider == "fal_flux":
-                ready = bool(settings.fal_api_key)
+        needs_generated_visuals = any(s["type"] != "PRESENTER" for s in plan["scenes"])
+        supplied_visuals = min(len(options.asset_paths), sum(s["type"] != "PRESENTER" for s in plan["scenes"]))
+        if needs_generated_visuals and supplied_visuals < sum(s["type"] != "PRESENTER" for s in plan["scenes"]):
+            if options.broll_provider == "seedance_2_6":
+                if not settings.higgsfield_api_key:
+                    blockers.append("Configure HIGGSFIELD_API_KEY on the server for Seedance 2.6.")
+                warnings.append(f"Seedance 2.6 B-roll estimate: ${video_estimate:.2f} before cache savings and discounts.")
             else:
-                ready = bool(settings.runpod_api_key and settings.runpod_flux_endpoint_id and settings.r2_account_id
-                             and settings.r2_access_key_id and settings.r2_secret_access_key)
-            if not ready:
-                blockers.append("Configure the selected supporting-image provider (fal.ai or RunPod with R2).")
+                ready = (bool(settings.fal_api_key) if settings.aivatar_image_provider == "fal_flux" else
+                         bool(settings.runpod_api_key and settings.runpod_flux_endpoint_id and settings.r2_account_id
+                              and settings.r2_access_key_id and settings.r2_secret_access_key))
+                if not ready:
+                    blockers.append("Configure the selected supporting-image provider (fal.ai or RunPod with R2).")
         warnings.append("Provider pricing and duration can vary. Budget is a local planning guard, not a provider billing cap.")
     # Existing presenter adapter uses a conservative per-call minute estimate. Never label it a quotation.
     presenter_estimate = sum(4 * math.ceil((s['end'] - s['start']) / 60)
                              for s in plan['scenes'] if s['type'] != 'FULL_VISUAL') if options.mode == 'production' else 0
     if presenter_estimate > options.budget_usd:
         blockers.append(f"The existing presenter guard estimates ${presenter_estimate:.2f}; increase the budget or reduce presenter coverage.")
+    elif video_estimate + presenter_estimate > options.budget_usd:
+        blockers.append("Estimated Seedance and presenter costs exceed the project budget.")
+    credit_estimate = render_credits(plan["duration"], options.mode == "demo")
+    if credit_estimate:
+        workspace = ensure_workspace(db)
+        if bucket_balances(db, workspace.id)["total"] < float(credit_estimate):
+            blockers.append(f"Estimated delivery needs {credit_estimate.normalize():f} credits. Add credits before generating.")
     return {**plan, "blockers": blockers, "warnings": warnings, "ready": not blockers,
+            "estimated_render_credits": float(credit_estimate),
             "presenter_guard_estimate_usd": presenter_estimate,
+            "seedance_estimate_usd": video_estimate,
             "total_cost_usd": None, "cost_note": "Voice and visual costs are not quoted. Actual usage appears when providers report it."}
 
 
@@ -86,7 +110,8 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
 def workspace(db: Session = Depends(get_db)):
     projects = list(db.scalars(select(Project).order_by(Project.created_at.desc())).all())
     commercial = commercial_status(db)
-    return {"channels": [row(c) for c in db.scalars(select(Channel).order_by(Channel.created_at)).all()],
+    return {"production_profiles": profile_catalog(),
+            "channels": [row(c) for c in db.scalars(select(Channel).order_by(Channel.created_at)).all()],
             "characters": [row(a) for a in db.scalars(select(Avatar).order_by(Avatar.created_at)).all()],
             "projects": [row(p) for p in projects],
             "jobs": [row(j) for j in db.scalars(select(Job).order_by(Job.created_at.desc()).limit(100)).all()],
@@ -94,7 +119,8 @@ def workspace(db: Session = Depends(get_db)):
                       "reported_cost_usd": round(sum(c.actual_cost_usd for c in db.scalars(select(CostEntry)).all()), 4),
                       "cost_note": "Provider-reported amounts only; zero can mean unreported.",
                       "concurrent_projects": settings.aivatar_max_project_jobs},
-            "deployment": "local", "billing_enabled": commercial["features"]["stripe_subscriptions"],
+            "deployment": "local", "billing_enabled": any(commercial["features"][feature] for feature in
+                ("stripe_subscriptions", "stripe_prepaid_credits", "render_billing")),
             "remote_team_access": commercial["features"]["team_roles"], "commercial": commercial}
 
 
@@ -151,12 +177,15 @@ def production(project_id: str, db: Session = Depends(get_db)):
 
 @router.get("/productions/{project_id}/files/{kind}")
 def download(project_id: str, kind: str, db: Session = Depends(get_db)):
-    if not db.get(Project, project_id):
+    project = db.get(Project, project_id)
+    if not project:
         raise HTTPException(404, "Project not found")
     allowed = {"video": ("final.mp4", "video/mp4"), "captions": ("captions/captions.srt", "application/x-subrip"),
                "plan": ("production-plan.json", "application/json")}
     if kind not in allowed:
         raise HTTPException(404, "Unknown export")
+    if kind == "video" and project.state != "COMPLETED":
+        raise HTTPException(404, "Export is not ready")
     relative, media_type = allowed[kind]
     base = (settings.aivatar_workspace / "projects" / project_id).resolve()
     path = base / relative
@@ -166,7 +195,9 @@ def download(project_id: str, kind: str, db: Session = Depends(get_db)):
 
 
 class ProfileUpdate(BaseModel):
-    name: str = Field(min_length=1, max_length=160)
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    production_mode: ProductionMode | None = None
+    niche: Niche | None = None
     settings_json: dict = Field(default_factory=dict)
 
 
@@ -174,8 +205,13 @@ class ProfileUpdate(BaseModel):
 def update_channel(channel_id: str, payload: ProfileUpdate, db: Session = Depends(get_db)):
     c = db.get(Channel, channel_id)
     if not c: raise HTTPException(404, "Channel not found")
-    c.name = payload.name.strip()
-    if not c.name: raise HTTPException(422, "Channel name is required")
+    if payload.name is not None:
+        c.name = payload.name.strip()
+        if not c.name: raise HTTPException(422, "Channel name is required")
+    if payload.production_mode is not None:
+        c.production_mode = payload.production_mode
+    if payload.niche is not None:
+        c.niche = payload.niche
     c.settings_json = {**(c.settings_json or {}), **payload.settings_json}
     try: db.commit()
     except Exception as exc:
@@ -188,8 +224,8 @@ async def upload(kind: str, request: Request):
     """Stream locally, validate the media, return a managed path. No third party transfer."""
     from uuid import uuid4
     from pipeline.render.ffmpeg import ffprobe
-    extensions = {"image": {".png", ".jpg", ".jpeg", ".webp"}, "music": {".mp3", ".wav", ".m4a"},
-                  "narration": {".mp3", ".wav", ".m4a"}}
+    extensions = {"image": {".png", ".jpg", ".jpeg", ".webp"}, "asset": {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".webm", ".mov"},
+                  "music": {".mp3", ".wav", ".m4a"}, "narration": {".mp3", ".wav", ".m4a"}}
     if kind not in extensions: raise HTTPException(422, "Unsupported upload kind")
     suffix = Path(request.headers.get("X-Filename", "")).suffix.lower()
     if suffix not in extensions[kind]: raise HTTPException(422, "Unsupported media extension")
@@ -204,10 +240,14 @@ async def upload(kind: str, request: Request):
                 if size > 100 * 1024 * 1024: raise HTTPException(413, "Media must be smaller than 100 MB")
                 handle.write(chunk)
         info = ffprobe(path)
-        expected = "video" if kind == "video" else ("audio" if kind in {"music", "narration"} else "image")
-        streams = [s for s in info.get("streams", []) if s.get("codec_type") == expected]
-        if not streams or (kind == "image" and not all(s.get("width", 0) > 0 and s.get("height", 0) > 0 for s in streams)):
+        # ffprobe exposes still images as video streams, including PNG/JPEG uploads.
+        expected = "audio" if kind in {"music", "narration"} else "video"
+        streams = [s for s in info.get("streams", []) if s.get("codec_type") == expected
+                   and not s.get("disposition", {}).get("attached_pic")]
+        if not streams or (expected == "video" and not all(s.get("width", 0) > 0 and s.get("height", 0) > 0 for s in streams)):
             raise ValueError("Wrong media type")
+        if suffix in extensions["image"] and streams[0]["codec_name"] not in {"png", "mjpeg", "webp"}:
+            raise ValueError("Expected a still image")
     except Exception as exc:
         path.unlink(missing_ok=True)
         if isinstance(exc, HTTPException): raise
@@ -224,7 +264,7 @@ def update_character(character_id: str, payload: AvatarCreate, db: Session = Dep
     project_ids = select(Project.id).where(Project.avatar_id == avatar.id)
     if db.scalars(select(Job).where(Job.project_id.in_(project_ids), Job.state.in_(["QUEUED", "RUNNING"]))).first():
         raise HTTPException(409, "Wait until this character's running productions finish before editing it")
-    for key, value in payload.model_dump().items(): setattr(avatar, key, value)
+    for key, value in payload.model_dump(exclude_unset=True).items(): setattr(avatar, key, value)
     db.commit(); db.refresh(avatar)
     return row(avatar)
 

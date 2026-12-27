@@ -4,6 +4,7 @@ from uuid import uuid4
 from sqlalchemy import Boolean, Float, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pipeline.storage.db import Base
+from pipeline.product import ConsentStatus, Niche, ProductionMode, PROFILE_VERSION
 
 def uid() -> str:
     return str(uuid4())
@@ -16,6 +17,9 @@ class Channel(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     name: Mapped[str] = mapped_column(String(160), unique=True, index=True)
     style_preset: Mapped[str] = mapped_column(String(80), default="documentary")
+    production_mode: Mapped[str] = mapped_column(String(40), default=ProductionMode.DOCUMENTARY)
+    niche: Mapped[str] = mapped_column(String(40), default=Niche.GENERAL)
+    profile_version: Mapped[int] = mapped_column(Integer, default=PROFILE_VERSION)
     aspect_ratio: Mapped[str] = mapped_column(String(16), default="16:9")
     resolution: Mapped[str] = mapped_column(String(16), default="1080p")
     settings_json: Mapped[dict] = mapped_column(JSON, default=dict)
@@ -33,6 +37,9 @@ class Avatar(Base):
     reference_image_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     voice_provider: Mapped[str] = mapped_column(String(80), default="ai33")
     voice_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    likeness_consent_status: Mapped[str] = mapped_column(String(16), default=ConsentStatus.PENDING)
+    voice_consent_status: Mapped[str] = mapped_column(String(16), default=ConsentStatus.PENDING)
+    rights_json: Mapped[dict] = mapped_column(JSON, default=dict)
     settings_json: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(default=now)
     channel: Mapped[Channel] = relationship(back_populates="avatars")
@@ -99,6 +106,7 @@ class Asset(Base):
     cache_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     locked: Mapped[bool] = mapped_column(Boolean, default=False)
     metadata_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    rights_json: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(default=now)
     project: Mapped[Project] = relationship(back_populates="assets")
 
@@ -206,6 +214,20 @@ class CreditLedger(Base):
     reason: Mapped[str] = mapped_column(String(160))
     project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"), nullable=True)
     provider: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    bucket: Mapped[str] = mapped_column(String(16), default="pack")
+    entry_type: Mapped[str] = mapped_column(String(16), default="legacy")
+    expires_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    grant_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=now)
+
+
+class BillingOperation(Base):
+    """An externally fulfilled purchase or a metered project, recorded with its ledger entries."""
+
+    __tablename__ = "billing_operations"
+    key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspace_accounts.id", ondelete="CASCADE"), index=True)
+    amount: Mapped[float] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(default=now)
 
 

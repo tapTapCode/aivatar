@@ -3,18 +3,23 @@
 The local account is intentionally single-user. Stripe and external auth are opt-in through
 environment variables; no payment or invitation is sent by merely opening Channel Studio.
 """
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from uuid import uuid4
+from typing import Annotated, Literal
+from uuid import NAMESPACE_URL, uuid4, uuid5
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 from pipeline.core.config import settings
-from pipeline.models.entities import CreditLedger, WorkspaceAccount, WorkspaceMember, WorkspaceSubscription
+from pipeline.models.entities import Asset, Project, WorkspaceAccount, WorkspaceMember, WorkspaceSubscription
 from pipeline.storage.db import get_db
 from pipeline.providers.registry import voice_provider
+from pipeline.studio.credits import bucket_balances, consume_credits, grant_credits
+from pipeline.studio.stripe_billing import checkout_enabled, checkout_metadata, checkout_offer, fulfill_event, verified_event
 
 router = APIRouter(prefix="/commercial", tags=["Commercial controls"])
 
@@ -27,8 +32,9 @@ def ensure_workspace(db: Session) -> WorkspaceAccount:
     db.add(account)
     db.flush()
     db.add(WorkspaceMember(workspace_id=account.id, email=account.owner_email, role="owner"))
-    db.add(CreditLedger(workspace_id=account.id, delta=settings.aivatar_default_credits,
-                        reason="local development allowance", provider="local"))
+    if settings.aivatar_default_credits > 0 and settings.aivatar_auth_mode == "local":
+        grant_credits(db, account.id, Decimal(str(settings.aivatar_default_credits)),
+                      "pack", "local development allowance")
     db.add(WorkspaceSubscription(workspace_id=account.id, plan="free", status="inactive"))
     db.commit()
     db.refresh(account)
@@ -40,12 +46,12 @@ def commercial_status(db: Session) -> dict:
     members = db.scalars(select(WorkspaceMember).where(WorkspaceMember.workspace_id == account.id)
                          .order_by(WorkspaceMember.created_at)).all()
     subscription = db.scalars(select(WorkspaceSubscription).where(WorkspaceSubscription.workspace_id == account.id)).first()
-    credits = db.scalar(select(func.coalesce(func.sum(CreditLedger.delta), 0.0))
-                         .where(CreditLedger.workspace_id == account.id)) or 0.0
+    credits = bucket_balances(db, account.id)
     return {
         "workspace": {"id": account.id, "name": account.name, "owner_email": account.owner_email},
         "members": [{"id": m.id, "email": m.email, "role": m.role} for m in members],
-        "credits": round(float(credits), 3),
+        "credits": credits["total"],
+        "credit_buckets": credits,
         "subscription": {"plan": subscription.plan, "status": subscription.status} if subscription else None,
         "features": {
             "voice_preview": True,
@@ -53,8 +59,9 @@ def commercial_status(db: Session) -> dict:
             "transitions": ["cut", "crossfade", "fade", "wipeleft", "slideright"],
             "scene_direction": True,
             "team_roles": settings.aivatar_auth_mode != "local",
-            "stripe_subscriptions": bool(settings.stripe_secret_key and settings.stripe_price_id),
-            "stripe_prepaid_credits": bool(settings.stripe_secret_key and settings.stripe_credit_price_id),
+            "stripe_subscriptions": checkout_enabled("subscription"),
+            "stripe_prepaid_credits": checkout_enabled("credits"),
+            "render_billing": settings.aivatar_render_credits_per_minute > 0,
         },
         "deployment": {"auth_mode": settings.aivatar_auth_mode, "public_base_url": settings.aivatar_public_base_url,
                        "stripe_configured": bool(settings.stripe_secret_key),
@@ -65,6 +72,124 @@ def commercial_status(db: Session) -> dict:
 @router.get("/status")
 def status(db: Session = Depends(get_db)):
     return commercial_status(db)
+
+
+def require_local_commercial():
+    if settings.aivatar_auth_mode != "local":
+        raise HTTPException(403, "This control is available only in local Studio.")
+
+
+class CreditChange(BaseModel):
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=3)
+    reason: str = Field(min_length=1, max_length=160)
+
+
+class CreditGrant(CreditChange):
+    bucket: Literal["monthly", "pack"]
+    expires_at: datetime | None = None
+
+
+class CreditConsume(CreditChange):
+    project_id: str | None = None
+
+
+@router.get("/credits", dependencies=[Depends(require_local_commercial)])
+def credits(db: Session = Depends(get_db)):
+    return bucket_balances(db, ensure_workspace(db).id)
+
+
+@router.post("/credits/grants", dependencies=[Depends(require_local_commercial)])
+def add_credit_grant(payload: CreditGrant, db: Session = Depends(get_db)):
+    workspace_id = ensure_workspace(db).id
+    try:
+        grant_credits(db, workspace_id, payload.amount, payload.bucket, payload.reason, payload.expires_at)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    db.commit()
+    return bucket_balances(db, workspace_id)
+
+
+@router.post("/credits/consume", dependencies=[Depends(require_local_commercial)])
+def spend_credits(payload: CreditConsume, db: Session = Depends(get_db)):
+    workspace_id = ensure_workspace(db).id
+    if payload.project_id and db.get(Project, payload.project_id) is None:
+        raise HTTPException(404, "Project not found")
+    try:
+        consume_credits(db, workspace_id, payload.amount, payload.reason, payload.project_id)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from exc
+    db.commit()
+    return bucket_balances(db, workspace_id)
+
+
+class AssetRights(BaseModel):
+    source: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+    status: Literal["unverified", "approved", "restricted", "rejected"]
+    license: str = Field(default="", max_length=2000)
+    restrictions: str = Field(default="", max_length=2000)
+
+def _production_assets(project: Project) -> dict[str, Asset]:
+    tracked = {asset.id: asset for asset in project.assets}
+    assets = {}
+    options = project.production_json or {}
+    sources = [
+        ("supporting_media", path) for path in (options.get("asset_paths") or [])
+    ] + [("music", options.get("music_path")), ("narration", options.get("narration_path"))]
+    for kind, path in sources:
+        if not path:
+            continue
+        asset_id = str(uuid5(NAMESPACE_URL, f"aivatar:production:{project.id}:{kind}:{path}"))
+        if asset_id in assets:
+            continue
+        # Draft attachments already live in production options. Give each one a
+        # stable ID and persist its Asset row only when the creator saves rights.
+        assets[asset_id] = tracked.pop(asset_id, None) or Asset(
+            id=asset_id, project_id=project.id, kind=kind, provider="studio_input", path=path,
+        )
+    assets.update(tracked)
+    return assets
+
+
+@router.get("/productions/{project_id}/assets", dependencies=[Depends(require_local_commercial)])
+def production_assets(project_id: str, db: Session = Depends(get_db)):
+    project = db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(404, "Production not found")
+    return [
+        {"id": asset.id, "name": Path(asset.path).name, "kind": asset.kind,
+         "rights_json": asset.rights_json or {}}
+        for asset in _production_assets(project).values()
+    ]
+
+
+@router.patch("/productions/{project_id}/assets/{asset_id}/rights", dependencies=[Depends(require_local_commercial)])
+def update_production_asset_rights(project_id: str, asset_id: str, payload: AssetRights,
+                                   db: Session = Depends(get_db)):
+    # Serialize edits so simultaneous first saves of the same draft input reuse its row.
+    db.execute(update(Project).where(Project.id == project_id).values(name=Project.name))
+    project = db.get(Project, project_id)
+    asset = _production_assets(project).get(asset_id) if project is not None else None
+    if asset is None:
+        raise HTTPException(404, "Asset not found in this production")
+    db.add(asset)
+    return _save_rights(asset, payload, db)
+
+
+def _save_rights(asset: Asset, payload: AssetRights, db: Session) -> dict:
+    if payload.status in {"approved", "restricted"} and not payload.license.strip():
+        raise HTTPException(422, "Record the license or permission before approving an asset.")
+    asset.rights_json = payload.model_dump()
+    db.commit()
+    return {"id": asset.id, "rights_json": asset.rights_json}
+
+
+@router.patch("/assets/{asset_id}/rights", dependencies=[Depends(require_local_commercial)])
+def update_asset_rights(asset_id: str, payload: AssetRights, db: Session = Depends(get_db)):
+    asset = db.get(Asset, asset_id)
+    if asset is None:
+        raise HTTPException(404, "Asset not found")
+    return _save_rights(asset, payload, db)
 
 
 class PreviewRequest(BaseModel):
@@ -152,15 +277,24 @@ class CheckoutRequest(BaseModel):
 
 @router.post("/checkout")
 def checkout(payload: CheckoutRequest, db: Session = Depends(get_db)):
-    price_id = settings.stripe_price_id if payload.kind == "subscription" else settings.stripe_credit_price_id
-    if not settings.stripe_secret_key or not price_id:
-        raise HTTPException(409, "Stripe is not configured. Add STRIPE_SECRET_KEY and the matching price ID on the server.")
+    price_id, amount = checkout_offer(payload.kind)
+    if not checkout_enabled(payload.kind):
+        raise HTTPException(409, "Configure the Stripe key, webhook secret, price, and credit allotment.")
     account = ensure_workspace(db)
+    subscription = db.scalar(select(WorkspaceSubscription).where(WorkspaceSubscription.workspace_id == account.id))
+    if payload.kind == "subscription" and subscription and subscription.status == "active":
+        raise HTTPException(409, "This workspace already has an active subscription.")
     data = {"mode": "subscription" if payload.kind == "subscription" else "payment",
             "line_items[0][price]": price_id, "line_items[0][quantity]": "1",
             "success_url": payload.success_url or f"{settings.aivatar_public_base_url}/channel-studio?checkout=success",
             "cancel_url": payload.cancel_url or f"{settings.aivatar_public_base_url}/channel-studio?checkout=cancel",
             "client_reference_id": account.id}
+    for key, value in checkout_metadata(payload.kind, account.id, price_id, amount).items():
+        data[f"metadata[{key}]"] = value
+        if payload.kind == "subscription":
+            data[f"subscription_data[metadata][{key}]"] = value
+    if subscription and subscription.provider_customer_id:
+        data["customer"] = subscription.provider_customer_id
     try:
         with httpx.Client(timeout=20) as client:
             response = client.post("https://api.stripe.com/v1/checkout/sessions", data=data,
@@ -170,3 +304,30 @@ def checkout(payload: CheckoutRequest, db: Session = Depends(get_db)):
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(502, "Stripe checkout could not be created") from exc
     return {"checkout_url": session.get("url"), "session_id": session.get("id"), "kind": payload.kind}
+
+
+async def stripe_event(request: Request) -> dict:
+    if not settings.stripe_webhook_secret:
+        raise HTTPException(503, "Stripe webhook secret is not configured.")
+    try:
+        event = verified_event(await request.body(), request.headers.get("Stripe-Signature", ""),
+                               settings.stripe_webhook_secret)
+    except (ValueError, UnicodeError) as exc:
+        raise HTTPException(400, "Invalid Stripe webhook signature or payload.") from exc
+    key = settings.stripe_secret_key or ""
+    if key.startswith(("sk_live_", "rk_live_")) and event.get("livemode") is not True:
+        raise HTTPException(400, "Stripe event mode does not match the configured API key.")
+    if key.startswith(("sk_test_", "rk_test_")) and event.get("livemode") is not False:
+        raise HTTPException(400, "Stripe event mode does not match the configured API key.")
+    return event
+
+
+@router.post("/stripe/webhook")
+def stripe_webhook(event: dict = Depends(stripe_event), db: Session = Depends(get_db)):
+    try:
+        outcome = fulfill_event(db, event)
+        db.commit()
+    except (KeyError, TypeError, AttributeError, ValueError, InvalidOperation, OverflowError) as exc:
+        db.rollback()
+        raise HTTPException(400, "Invalid Stripe fulfillment data.") from exc
+    return {"outcome": outcome}

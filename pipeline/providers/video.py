@@ -12,6 +12,12 @@ from pipeline.storage.r2 import R2Storage
 class LTXProvider(VideoProvider):
     name = "ltx_2_3"
 
+    @staticmethod
+    def request_dimensions(width: int, height: int) -> tuple[int, int]:
+        # ltx_pipelines.distilled calls assert_resolution(..., is_two_stage=True).
+        # Stage 1 operates at half size on a 32px grid, so stage 2 needs 64px.
+        return ((width + 63) // 64) * 64, ((height + 63) // 64) * 64
+
     @property
     def model_family(self) -> str:
         return settings.aivatar_ltx_model
@@ -36,6 +42,7 @@ class LTXProvider(VideoProvider):
             raise ProviderUnavailable("R2 must be configured for remote LTX asset persistence")
         key = r2.project_key(project_id, "videos", filename)
         client = RunPodServerlessClient(settings.runpod_api_key, settings.runpod_base_url)
+        width, height = self.request_dimensions(int(kwargs.get("width", 1280)), int(kwargs.get("height", 720)))
         result = client.run(
             endpoint_id,
             {
@@ -43,8 +50,8 @@ class LTXProvider(VideoProvider):
                 "model_id": self.model_family,
                 "checkpoint": settings.aivatar_ltx_checkpoint,
                 "duration": duration,
-                "width": int(kwargs.get("width", 1280)),
-                "height": int(kwargs.get("height", 720)),
+                "width": width,
+                "height": height,
                 "fps": int(kwargs.get("fps", 24)),
                 "seed": int(kwargs.get("seed", 0)),
                 "pipeline": settings.aivatar_ltx_pipeline,
