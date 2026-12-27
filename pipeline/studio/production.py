@@ -97,7 +97,8 @@ def _source_summary(sources: list[dict]) -> dict:
     return {"state": "unknown", "sources": sources}
 
 
-def run_production(db, project, progress=lambda stage, fraction: None, *, job: Job | None = None):
+def run_production(db, project, progress=lambda stage, fraction: None, *, job: Job | None = None,
+                   retry_failed: bool = False):
     options = ProductionOptions(**project.production_json)
     _automatic_music(options)
     demo = options.mode == "demo"
@@ -146,7 +147,7 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
                             for s in project.scenes if s.type != "FULL_VISUAL")
             if seedance_estimate(options, actual) + presenter > options.budget_usd:
                 raise ValueError("Replanned Seedance and presenter costs exceed the project budget.")
-        generate_visual_assets(db, project, mock=demo, scene_ids=missing)
+        generate_visual_assets(db, project, mock=demo, scene_ids=missing, retry_failed=retry_failed)
     visuals = {}
     for asset in db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "visual")
                             .order_by(Asset.created_at.desc())).all():

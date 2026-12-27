@@ -136,7 +136,7 @@ class JobManager:
 
     def enqueue_studio_render(self, project_id: str) -> str:
         """Queue an approved Channel Studio production run."""
-        job_id = self._create_job(project_id, "studio_render")
+        job_id = self._create_job(project_id, "studio_render", {"retry_failed": True})
         self._submit(job_id)
         return job_id
 
@@ -183,6 +183,8 @@ class JobManager:
             if not job.retryable or job.attempts >= job.max_attempts:
                 return False
             job.state = JobState.QUEUED.value
+            if job.kind in {"studio_render", "asset_batch"}:
+                job.payload_json = {**(job.payload_json or {}), "retry_failed": True}
             job.cancel_requested = False
             job.error = None
             job.started_at = None
@@ -194,12 +196,17 @@ class JobManager:
         return True
 
     @staticmethod
-    def _start_job(db, job: Job) -> None:
+    def _start_job(db, job: Job) -> bool:
         if job.cancel_requested:
             job.state = JobState.CANCELLED.value
             job.finished_at = datetime.now(timezone.utc)
             db.commit()
             raise RuntimeError("Job cancelled before start")
+        # Consume the user's approval in the same commit as starting the attempt.
+        # Recovery of a running job may resume polling, but cannot replace a failed request.
+        payload = dict(job.payload_json or {})
+        retry_failed = payload.pop("retry_failed", False)
+        job.payload_json = payload
         job.state = JobState.RUNNING.value
         job.started_at = datetime.now(timezone.utc)
         job.heartbeat_at = job.started_at
@@ -207,6 +214,7 @@ class JobManager:
         job.progress = 0.05
         job.error = None
         db.commit()
+        return retry_failed
 
     @staticmethod
     def _complete_job(db, job: Job) -> None:
@@ -271,13 +279,14 @@ class JobManager:
                 job = db.get(Job, job_id); project = db.get(Project, project_id)
                 if not job or not project: return
                 try:
-                    self._start_job(db, job)
+                    retry_failed = self._start_job(db, job)
                     with self._heartbeat(job_id):
                         run_production(
                             db,
                             project,
                             progress=lambda stage, fraction: self._update_progress(job_id, stage, fraction),
                             job=job,
+                            retry_failed=retry_failed,
                         )
                 except Exception as exc:
                     db.rollback()
@@ -313,10 +322,13 @@ class JobManager:
                 job = db.get(Job, job_id); project = db.get(Project, project_id)
                 if not job or not project: return
                 try:
-                    self._start_job(db, job)
+                    retry_failed = self._start_job(db, job)
                     with self._heartbeat(job_id):
-                        results = generate_visual_assets(db, project, mock=bool(payload.get("mock", True)), force=bool(payload.get("force", False)))
-                    job.payload_json = {**payload, "generated": len(results), "cache_hits": sum(1 for r in results if r["cache_hit"])}
+                        results = generate_visual_assets(db, project, mock=bool(payload.get("mock", True)),
+                                                         force=bool(payload.get("force", False)),
+                                                         retry_failed=retry_failed)
+                    job.payload_json = {**job.payload_json, "generated": len(results),
+                                        "cache_hits": sum(1 for r in results if r["cache_hit"])}
                     self._complete_job(db, job)
                 except Exception as exc:
                     self._fail_job(db, job, exc)

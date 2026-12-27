@@ -10,7 +10,7 @@ Set `HIGGSFIELD_API_KEY` in the server environment or the ignored local `.env` u
 
 From the checkout root with the pipeline environment active, run `python scripts/verify_seedance_m1.py` for preflight. Add `--submit` to authorize one paid five-second 4K generation. This isolated proof uses local speech and the Studio production pipeline. It stores source and export paths, checksums, request ID, frame count and technical checks in `workspace/m1-seedance-1440p/evidence.json`. Review both contact sheets and play the final MP4 before signing off. The proof never updates ClickUp.
 
-Rerunning with `--submit` resumes the saved request. If submission was interrupted before an ID was received, check the provider request history before retrying. An empty `request.id` prevents automatic resubmission. Preserve the project directory while a job is outstanding.
+Rerunning with `--submit`, approving the production again, or selecting Retry first checks the saved request. If Higgsfield confirms that the same request failed, this action authorizes one new paid submission for that scene. Automatic restart recovery resumes polling only. An empty `request.id` means the submission outcome is unknown. Check the provider request history before retrying and preserve the project directory while a job is outstanding.
 
 ## Wan presenter clips
 

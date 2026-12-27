@@ -112,7 +112,8 @@ def main() -> int:
             if not args.submit:
                 print("Ready. No generation requested.")
                 return 0
-            run_production(db, project, progress=lambda stage, _: print(stage, flush=True))
+            run_production(db, project, progress=lambda stage, _: print(stage, flush=True),
+                           retry_failed=args.submit)
         print(json.dumps(verify(db, project, root), indent=2))
     return 0
 

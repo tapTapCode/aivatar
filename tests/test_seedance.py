@@ -2,6 +2,7 @@
 import json
 import sys
 
+import httpx
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -85,8 +86,97 @@ def test_interrupted_request_cannot_double_bill(tmp_path, monkeypatch, lost_rece
     provider = SeedanceProvider()
     for error in (TimeoutError, RuntimeError if lost_receipt else TimeoutError):
         with pytest.raises(error):
-            provider.generate("Lake", 5, tmp_path, resolution="1440p", aspect_ratio="16:9")
+            provider.generate("Lake", 5, tmp_path, resolution="1440p", aspect_ratio="16:9", retry_failed=True)
     assert calls == [provider.model]
+
+
+@pytest.fixture
+def seedance_api(monkeypatch):
+    """Simulate the REST boundary, including HTTP 200 responses containing an error."""
+    monkeypatch.setattr(settings, "higgsfield_api_key", "fixture")
+    submissions = []
+    statuses = {}
+
+    def request(self, method, url, **kwargs):
+        if method == "POST":
+            request_id = f"job-{len(submissions) + 1}"
+            submissions.append(request_id)
+            payload = {"request_id": request_id}
+        else:
+            assert method == "GET" and url.endswith("/status")
+            payload = statuses[url.split("/")[-2]]
+        return httpx.Response(200, json=payload, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(httpx.Client, "request", request)
+    return submissions, statuses
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["new-failure", "saved-failure"])
+def test_only_explicit_retry_replaces_confirmed_failure(tmp_path, seedance_api, legacy):
+    submissions, statuses = seedance_api
+    ticket = tmp_path / "request.id"
+    provider = SeedanceProvider()
+    options = {"resolution": "1440p", "aspect_ratio": "16:9"}
+    first = {"status": "failed", "request_id": "job-1", "error": "Insufficient credit"}
+    if legacy:
+        ticket.write_text("job-1", encoding="utf-8")
+        submissions.append("job-1")
+        statuses["job-1"] = {"data": first}
+    else:
+        statuses["job-1"] = first
+        with pytest.raises(RuntimeError):
+            provider.generate("Lake", 5, tmp_path, retry_failed=True, **options)
+        assert submissions == ["job-1"]
+
+    with pytest.raises(RuntimeError):
+        provider.generate("Lake", 5, tmp_path, **options)
+    assert submissions == ["job-1"]
+
+    # Even a second terminal failure must stop after one new paid submission.
+    statuses["job-2"] = {"request_id": "job-2", "status": "failed", "error": "Insufficient credit"}
+    with pytest.raises(RuntimeError):
+        provider.generate("Lake", 5, tmp_path, retry_failed=True, **options)
+    assert submissions == ["job-1", "job-2"]
+
+
+@pytest.mark.parametrize("status", [
+    {"status": "failed", "request_id": "another-job", "error": "Insufficient credit"},
+    {"status": "failed", "error": "Insufficient credit"},
+    {"request_id": "original", "error": "Temporary error"},
+    {"status": "running", "data": {"status": "failed", "request_id": "original"}},
+    {"status": "failed", "request_id": "original", "video": {"url": "fixture"}},
+    {"status": "canceled", "request_id": "original"},
+    {"status": "nsfw", "request_id": "original"},
+    {"status": "completed", "request_id": "original"},
+], ids=["wrong-id", "missing-id", "ambiguous", "conflicting-status", "conflicting-video",
+        "canceled", "moderated", "missing-download"])
+def test_retry_preserves_unconfirmed_or_ineligible_receipts(tmp_path, seedance_api, status):
+    submissions, statuses = seedance_api
+    ticket = tmp_path / "request.id"
+    ticket.write_text("original", encoding="utf-8")
+    statuses["original"] = status
+    with pytest.raises(RuntimeError):
+        SeedanceProvider().generate("Lake", 5, tmp_path, resolution="1440p", aspect_ratio="16:9", retry_failed=True)
+    assert ticket.read_text(encoding="utf-8") == "original"
+    assert submissions == []
+
+
+def test_completed_job_retries_download_without_resubmitting(tmp_path, seedance_api, monkeypatch):
+    submissions, statuses = seedance_api
+    statuses["job-1"] = {"status": "completed", "request_id": "job-1", "video": {"url": "fixture"}}
+    downloads = []
+
+    def download(self, url, destination):
+        downloads.append(url)
+        raise TimeoutError("interrupted download")
+
+    monkeypatch.setattr(HiggsfieldClient, "download", download)
+    for retry in (False, True):
+        with pytest.raises(TimeoutError, match="interrupted download"):
+            SeedanceProvider().generate("Lake", 5, tmp_path, resolution="1440p", aspect_ratio="16:9",
+                                        retry_failed=retry)
+    assert downloads == ["fixture", "fixture"]
+    assert submissions == ["job-1"]
 
 
 def test_4k_studio_proof_offline(tmp_path, monkeypatch):
@@ -105,7 +195,9 @@ def test_4k_studio_proof_offline(tmp_path, monkeypatch):
             assert url.endswith("/bytedance/seedance-2.6/text-to-video")
             assert kwargs["json"]["resolution"] == "4k"
             assert kwargs["json"]["duration"] == 5
-            return {"request_id": "offline-fixture"}
+            return {"request_id": "failed-job" if len(calls) == 1 else "offline-fixture"}
+        if url.endswith("/requests/failed-job/status"):
+            return {"status": "failed", "request_id": "failed-job", "error": "Insufficient credit"}
         assert url.endswith("/requests/offline-fixture/status")
         return {"status": "completed", "video": {"url": "fixture"}}
 
@@ -122,6 +214,11 @@ def test_4k_studio_proof_offline(tmp_path, monkeypatch):
     monkeypatch.setattr(proof, "narration", tone)
     monkeypatch.setattr(HiggsfieldClient, "_request", request)
     monkeypatch.setattr(HiggsfieldClient, "download", download)
+    with pytest.raises(RuntimeError, match="Insufficient credit"):
+        proof.main()
+    assert calls == ["POST", "GET"]
+    # Simulate a second CLI invocation after the balance has been replenished.
+    monkeypatch.setattr(settings, "aivatar_workspace", tmp_path)
     assert proof.main() == 0
     root = tmp_path / "m1-seedance-1440p"
     report = json.loads((root / "evidence.json").read_text())
@@ -130,4 +227,4 @@ def test_4k_studio_proof_offline(tmp_path, monkeypatch):
     assert report["source_quality"]["request_id"] == "offline-fixture"
     assert report["source_quality"]["width"] == 3840
     assert report["visual_review"] == "pending"
-    assert calls == ["POST", "GET"]
+    assert calls == ["POST", "GET", "GET", "POST", "GET"]

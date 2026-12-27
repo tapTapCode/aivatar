@@ -245,6 +245,14 @@ class AuthorizedHeyGenProvider(PresenterProvider):
         )
 
 
+class HiggsfieldGenerationFailed(RuntimeError):
+    """A terminal failure confirmed for this specific Higgsfield request."""
+
+    def __init__(self, request_id: str, message: str) -> None:
+        super().__init__(message)
+        self.request_id = request_id
+
+
 class HiggsfieldClient:
     """Small server-side client for Higgsfield's documented async REST flow."""
 
@@ -280,7 +288,9 @@ class HiggsfieldClient:
             response = client.request(method, url, headers=self._headers(), **kwargs)
             response.raise_for_status()
             payload = response.json()
-        if isinstance(payload, dict) and payload.get("error"):
+        # Status polls can return HTTP 200 with both a terminal state and an error.
+        # Let wait() verify the job identity before classifying those responses.
+        if method != "GET" and isinstance(payload, dict) and payload.get("error"):
             raise RuntimeError(f"Higgsfield API error: {payload['error']}")
         return payload
 
@@ -319,6 +329,21 @@ class HiggsfieldClient:
             status_payload = self._request("GET", status_url)
             status_body = self._body(status_payload)
             status = str(status_body.get("status") or status_payload.get("status") or "").lower()
+            error = status_body.get("error") or status_payload.get("error")
+            parts = (status_body, status_payload)
+            ids = [part["request_id"] for part in parts if "request_id" in part]
+            if request_id and any(value != request_id for value in ids):
+                raise RuntimeError("Higgsfield returned a different request ID while polling.")
+            if status == "failed":
+                message = f"Higgsfield generation failed: {error or 'Unknown error'}"
+                # Only an unambiguous failure can release a paid request for retry.
+                if (request_id and ids
+                        and all(str(part.get("status", "failed")).lower() == "failed" for part in parts)
+                        and not any(part.get("video") or part.get("video_url") for part in parts)):
+                    raise HiggsfieldGenerationFailed(request_id, message)
+                raise RuntimeError(message)
+            if error:
+                raise RuntimeError(f"Higgsfield API error: {error}")
             if status == "completed":
                 video = status_body.get("video") or status_payload.get("video") or {}
                 video_url = video.get("url") if isinstance(video, dict) else video
@@ -326,7 +351,7 @@ class HiggsfieldClient:
                 if not video_url:
                     raise RuntimeError(f"Higgsfield completed without a video URL: {status_payload}")
                 return {**status_body, "video_url": str(video_url), "request_id": request_id}
-            if status in {"failed", "nsfw", "canceled", "cancelled"}:
+            if status in {"nsfw", "canceled", "cancelled"}:
                 raise RuntimeError(f"Higgsfield generation {status}: {status_body.get('error') or status_body}")
             time.sleep(self.poll_interval)
         raise TimeoutError(f"Higgsfield generation {request_id or status_url} exceeded {timeout:.0f}s")

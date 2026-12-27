@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import math
+from hashlib import sha256
 from pathlib import Path
 
 import httpx
 
 from pipeline.providers.base import ProviderResult, ProviderUnavailable, VideoProvider
-from pipeline.providers.presenter import HiggsfieldClient
+from pipeline.providers.presenter import HiggsfieldClient, HiggsfieldGenerationFailed
 from pipeline.core.config import settings
 from pipeline.render.ffmpeg import ffprobe
 from pipeline.render.media import video_stream
@@ -40,7 +41,24 @@ class SeedanceProvider(VideoProvider):
     def estimate(cls, params: dict) -> float:
         return round(cls.rates[params["resolution"]] * params["duration"], 4)
 
-    def generate(self, prompt: str, duration: float, output_dir: Path, **kwargs) -> ProviderResult:
+    def _submit(self, client: HiggsfieldClient, ticket: Path, prompt: str, params: dict) -> str:
+        # An empty ticket guards against another charge when the POST response is lost.
+        try:
+            receipt = client.submit(self.model, {"prompt": prompt, **params})
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in {400, 401, 402, 403, 404, 422, 429}:
+                ticket.unlink()
+            raise
+        request_id = client._body(receipt).get("request_id") or receipt.get("request_id")
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise RuntimeError("Seedance submission unconfirmed. Check Higgsfield request history before retrying.")
+        pending = ticket.with_suffix(".tmp")
+        pending.write_text(request_id, encoding="utf-8")
+        pending.replace(ticket)
+        return request_id
+
+    def generate(self, prompt: str, duration: float, output_dir: Path, *,
+                 retry_failed: bool = False, **kwargs) -> ProviderResult:
         if not settings.higgsfield_api_key:
             raise ProviderUnavailable("Configure HIGGSFIELD_API_KEY on the server.")
         params = self.parameters(kwargs["aspect_ratio"], kwargs["resolution"], duration)["request"]
@@ -48,28 +66,33 @@ class SeedanceProvider(VideoProvider):
                                   timeout=settings.higgsfield_http_timeout_seconds,
                                   poll_interval=settings.higgsfield_poll_interval_seconds)
         output_dir.mkdir(parents=True, exist_ok=True)
-        # Each directory belongs to one project scene and generation contract.
-        # Reserve it before POST. A lost response must never cause an automatic second charge.
         ticket = output_dir / "request.id"
-        if not ticket.exists():
+        if ticket.exists():
+            request_id = ticket.read_text(encoding="utf-8").strip()
+            if not request_id:
+                raise RuntimeError("Seedance submission unconfirmed. Check Higgsfield request history before retrying.")
+        else:
             ticket.touch(exist_ok=False)
-            try:
-                receipt = client.submit(self.model, {"prompt": prompt, **params})
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code in {400, 401, 402, 403, 404, 422, 429}:
-                    ticket.unlink()
-                raise
-            request_id = client._body(receipt).get("request_id") or receipt.get("request_id")
-            if request_id:
-                pending = ticket.with_suffix(".tmp")
-                pending.write_text(str(request_id), encoding="utf-8")
-                pending.replace(ticket)
-        request_id = ticket.read_text(encoding="utf-8").strip()
-        if not request_id:
-            raise RuntimeError("Seedance submission unconfirmed. Check Higgsfield request history before retrying.")
+            request_id = self._submit(client, ticket, prompt, params)
+            retry_failed = False
         clip = output_dir / "source.mp4"
         if not clip.is_file():
-            result = client.wait({"request_id": request_id}, timeout=settings.higgsfield_generation_timeout_seconds)
+            timeout = settings.higgsfield_generation_timeout_seconds
+            try:
+                result = client.wait({"request_id": request_id}, timeout=timeout)
+            except HiggsfieldGenerationFailed as failure:
+                if not retry_failed or failure.request_id != request_id:
+                    raise
+                # Only one worker may replace this failed ID, even if two pollers saw it fail.
+                digest = sha256(request_id.encode()).hexdigest()
+                archive = output_dir / f"request.failed-{digest}.id"
+                with archive.open("x", encoding="utf-8") as saved:
+                    saved.write(request_id)
+                if ticket.read_text(encoding="utf-8").strip() != request_id:
+                    raise RuntimeError("Seedance request changed during retry.") from failure
+                ticket.write_text("", encoding="utf-8")
+                request_id = self._submit(client, ticket, prompt, params)
+                result = client.wait({"request_id": request_id}, timeout=timeout)
             temp = output_dir / "download.mp4"
             client.download(result["video_url"], temp)
             info = ffprobe(temp)

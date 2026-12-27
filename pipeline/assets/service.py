@@ -202,6 +202,7 @@ def _render_source(scene: Scene, source: Path, source_kind: str, output: Path, w
 
 
 def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, force: bool = False,
+                           retry_failed: bool = False,
                            scene_ids: set[str] | None = None) -> list[dict]:
     if not project.scenes:
         raise ValueError("Project must be planned first")
@@ -250,7 +251,7 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
                     with resource_limits.reserve("video_gpu"):
                         provider_result = SeedanceProvider().generate(
                             scene.visual_prompt, duration, dirs["videos"] / f"scene_{scene.ordinal:03}" / key,
-                            aspect_ratio=aspect_ratio, resolution=resolution,
+                            aspect_ratio=aspect_ratio, resolution=resolution, retry_failed=retry_failed,
                         )
                 elif source_kind == "video":
                     provider = MockVideoProvider() if mock else LTXProvider()
