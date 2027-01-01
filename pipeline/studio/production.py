@@ -7,7 +7,8 @@ from pipeline.core.config import settings
 from pipeline.core.enums import JobState
 from pipeline.core.services import generate_master_voice
 from pipeline.models.entities import Asset, Avatar, Channel, Job, Scene, RenderHistory, CostEntry, now
-from pipeline.studio.planning import ProductionOptions, build_plan, seedance_estimate
+from pipeline.assets.broll import BROLL_PROVIDERS
+from pipeline.studio.planning import ProductionOptions, build_plan, broll_estimate, uncovered_visuals
 from pipeline.studio.render_billing import render_credits, settle_render
 from pipeline.assets.service import generate_visual_assets
 from pipeline.presenter.service import generate_presenter_for_scene
@@ -123,7 +124,7 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
             db.add(Scene(project_id=project.id, ordinal=beat["ordinal"], start=beat["start"], end=beat["end"],
                          type=beat["type"], visual_prompt=beat["visual_prompt"], motion=beat["motion"],
                          asset_strategy="presenter_only" if beat["type"] == "PRESENTER" else
-                                        ("seedance_2_6" if options.broll_provider == "seedance_2_6" else "flux_motion"),
+                                        (options.broll_provider if options.broll_provider in BROLL_PROVIDERS else "flux_motion"),
                          layout_json={"narration": beat["narration"]}))
         project.presenter_actual = plan["presenter_seconds"] / duration
         project.state = "PLANNING"
@@ -140,14 +141,21 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
     visual_scenes = [scene for scene in project.scenes if scene.type != "PRESENTER"]
     missing = {scene.id for scene in visual_scenes[len(options.asset_paths):]}
     if missing:
-        if not demo and options.broll_provider == "seedance_2_6":
+        if not demo and options.broll_provider in BROLL_PROVIDERS:
             # Imported narration or manual changes can alter the count after preflight.
             actual = [{"type": s.type, "start": s.start, "end": s.end} for s in project.scenes]
             presenter = sum(4 * math.ceil((s.end - s.start) / 60)
                             for s in project.scenes if s.type != "FULL_VISUAL")
-            if seedance_estimate(options, actual) + presenter > options.budget_usd:
-                raise ValueError("Replanned Seedance and presenter costs exceed the project budget.")
-        generate_visual_assets(db, project, mock=demo, scene_ids=missing, retry_failed=retry_failed)
+            if broll_estimate(options, actual) + presenter > options.budget_usd:
+                raise ValueError("Replanned B-roll and presenter costs exceed the project budget.")
+            approved = (job.payload_json or {}).get("approved_visual_count") if job is not None else None
+            if approved is None:
+                # Direct calls and jobs saved before approval counts were recorded.
+                approved = len(uncovered_visuals(options, build_plan(options)["scenes"]))
+            if options.asset_paths and len(missing) > approved:
+                raise ValueError("Narration needs additional paid B-roll. Review the new plan or add more uploads.")
+        generate_visual_assets(db, project, mock=demo, scene_ids=missing, retry_failed=retry_failed,
+                               approved_broll_provider=options.broll_provider)
     visuals = {}
     for asset in db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "visual")
                             .order_by(Asset.created_at.desc())).all():

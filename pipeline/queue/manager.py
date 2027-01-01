@@ -134,9 +134,11 @@ class JobManager:
         self._submit(job_id)
         return job_id
 
-    def enqueue_studio_render(self, project_id: str) -> str:
+    def enqueue_studio_render(self, project_id: str, *, approved_visual_count: int | None = None) -> str:
         """Queue an approved Channel Studio production run."""
-        job_id = self._create_job(project_id, "studio_render", {"retry_failed": True})
+        job_id = self._create_job(project_id, "studio_render", {
+            "retry_failed": True, "approved_visual_count": approved_visual_count,
+        })
         self._submit(job_id)
         return job_id
 

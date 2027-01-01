@@ -1,4 +1,4 @@
-"""Run one resumable five-second Higgsfield M1 proof in a separate local workspace."""
+"""Run a resumable five-second Seedance or Kling M1 proof in a separate local workspace."""
 from __future__ import annotations
 
 import argparse
@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from pipeline.core.config import settings
 from pipeline.models.entities import Asset, Channel, Project, RenderHistory
+from pipeline.providers.kling import KlingProvider
 from pipeline.providers.seedance import SeedanceProvider
 from pipeline.render.ffmpeg import ffprobe, run, sha256
 from pipeline.render.media import delivery_qc, video_stream
@@ -41,16 +42,16 @@ def narration(root: Path) -> Path:
     return audio
 
 
-def verify(db: Session, project: Project, root: Path) -> dict:
+def verify(db: Session, project: Project, root: Path, provider=SeedanceProvider) -> dict:
     asset = db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "visual")
                        .order_by(Asset.created_at.desc())).first()
     history = db.scalars(select(RenderHistory).where(RenderHistory.project_id == project.id)
                          .order_by(RenderHistory.created_at.desc())).first()
     quality = history.qc_json["source_quality"]["sources"][0]
-    if (asset.provider.removeprefix("cache:") != SeedanceProvider.name or not quality.get("request_id")
-            or quality.get("model") != SeedanceProvider.model or quality["state"] != "native"
-            or quality["request"]["resolution"] != "4k"):
-        raise ValueError("Missing native Seedance 2.6 production evidence")
+    if (asset.provider.removeprefix("cache:") != provider.name or not quality.get("request_id")
+            or quality.get("model") != provider.model or quality["state"] != "native"
+            or quality.get("request") != provider.parameters("16:9", "1440p", SECONDS)["request"]):
+        raise ValueError(f"Missing native {provider.name} production evidence")
     source, final = Path(asset.metadata_json["source_path"]), Path(history.output_path)
     raw = video_stream(ffprobe(source))
     if (raw["width"], raw["height"]) != (3840, 2160) or float(raw["duration"]) < SECONDS - 0.05:
@@ -73,8 +74,13 @@ def verify(db: Session, project: Project, root: Path) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--submit", action="store_true", help="Authorize one paid generation or resume it")
+    parser.add_argument("--provider", choices=["seedance", "kling"], default="seedance")
     args = parser.parse_args()
-    root = (settings.aivatar_workspace / "m1-seedance-1440p").resolve()
+    kling = args.provider == "kling"
+    provider = KlingProvider if kling else SeedanceProvider
+    selection = "kling_v3_4k" if kling else "seedance_2_6"
+    project_id = "kling-v3-4k-m1" if kling else PROJECT
+    root = (settings.aivatar_workspace / f"m1-{args.provider}-1440p").resolve()
     root.mkdir(parents=True, exist_ok=True)
     settings.aivatar_workspace = root
     # Internal proof only. No customer workspace, credit ledger or production queue.
@@ -84,28 +90,31 @@ def main() -> int:
     engine = create_engine(f"sqlite:///{root / 'acceptance.db'}")
     Base.metadata.create_all(engine)
     with Session(engine) as db:
-        project = db.get(Project, PROJECT)
+        project = db.get(Project, project_id)
         if project is None:
             channel = Channel(name="M1 isolated delivery check")
             db.add(channel)
             db.flush()
             options = ProductionOptions(
-                channel_id=channel.id, name="Seedance 2.6 delivery proof", script=SCRIPT,
-                mode="production", broll_provider="seedance_2_6", resolution="1440p", aspect_ratio="16:9",
+                channel_id=channel.id, name=f"{args.provider.title()} delivery proof", script=SCRIPT,
+                mode="production", broll_provider=selection, resolution="1440p", aspect_ratio="16:9",
                 presenter_target=0, narration_path=str(narration(root)), captions=False,
-                transition_style="cut", budget_usd=6, scene_seconds=10,
+                transition_style="cut", budget_usd=2.10 if kling else 6, scene_seconds=10,
                 visual_style="One continuous photorealistic wide shot. Slow lateral tracking, crisp ripples, "
                              "sunlit pine trees, stable horizon, no text, no logos",
             )
-            project = Project(id=PROJECT, channel_id=channel.id, name=options.name, script=options.script,
+            project = Project(id=project_id, channel_id=channel.id, name=options.name, script=options.script,
                               expected_duration=SECONDS, resolution=options.resolution, aspect_ratio="16:9",
                               presenter_target=0, budget_usd=options.budget_usd, production_json=options.model_dump())
             db.add(project)
             db.commit()
         if project.state != "COMPLETED":
             options = ProductionOptions(**project.production_json)
+            if options.broll_provider != selection:
+                raise ValueError("Saved project uses a different provider")
             review = preflight(options, db)
-            print(f"One 5s 4K Seedance request. Base estimate USD {review['seedance_estimate_usd']:.2f}.")
+            estimate = review[f"{args.provider}_estimate_usd"]
+            print(f"One 5s 4K {args.provider.title()} request. Base estimate USD {estimate:.2f}.")
             if review["blockers"]:
                 print("Blocked:", *review["blockers"], sep="\n")
                 return 2
@@ -113,8 +122,8 @@ def main() -> int:
                 print("Ready. No generation requested.")
                 return 0
             run_production(db, project, progress=lambda stage, _: print(stage, flush=True),
-                           retry_failed=args.submit)
-        print(json.dumps(verify(db, project, root), indent=2))
+                           retry_failed=args.submit and not kling)
+        print(json.dumps(verify(db, project, root, provider), indent=2))
     return 0
 
 

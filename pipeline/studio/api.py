@@ -10,11 +10,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from pipeline.core.config import settings
+from pipeline.assets.broll import BROLL_PROVIDERS
+from pipeline.audio.master import audio_duration
 from pipeline.models.entities import Channel, Avatar, Project, Job, RenderHistory, CostEntry
 from pipeline.storage.db import get_db
 from pipeline.models.schemas import AvatarCreate
 from pipeline.product import ConsentStatus, Niche, ProductionMode, profile_catalog
-from pipeline.studio.planning import ProductionOptions, build_plan, seedance_estimate
+from pipeline.studio.planning import ProductionOptions, build_plan, broll_estimate, uncovered_visuals
 from pipeline.studio.commercial import router as commercial_router, commercial_status, ensure_workspace
 from pipeline.studio.credits import bucket_balances
 from pipeline.studio.render_billing import render_credits
@@ -35,9 +37,24 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
     avatar = db.get(Avatar, options.avatar_id) if options.avatar_id else None
     if options.avatar_id and (not avatar or avatar.channel_id != channel.id):
         raise HTTPException(422, "Choose a character belonging to this channel")
-    plan = build_plan(options)
-    video_estimate = seedance_estimate(options, plan["scenes"])
     blockers, warnings = [], []
+    narration_seconds = None
+    if (options.mode == "production" and options.broll_provider in BROLL_PROVIDERS
+            and options.narration_path and Path(options.narration_path).is_file()):
+        try:
+            narration_seconds = audio_duration(Path(options.narration_path))
+            if not math.isfinite(narration_seconds) or narration_seconds <= 0:
+                raise ValueError("Invalid narration duration")
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            narration_seconds = None
+            warnings.append("Could not measure narration. B-roll estimates use script timing.")
+    plan = build_plan(options, narration_seconds)
+    uncovered = uncovered_visuals(options, plan["scenes"])
+    try:
+        video_estimate = broll_estimate(options, plan["scenes"])
+    except ValueError as exc:
+        blockers.append(str(exc))
+        video_estimate = 0.0
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         blockers.append("Install FFmpeg and ffprobe on the machine running Aivatar.")
     if options.music_path and not Path(options.music_path).is_file():
@@ -73,13 +90,16 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
                     blockers.append("Upload a character reference image.")
             else:
                 blockers.append("Automatic production currently supports HeyGen or Higgsfield presenters.")
-        needs_generated_visuals = any(s["type"] != "PRESENTER" for s in plan["scenes"])
-        supplied_visuals = min(len(options.asset_paths), sum(s["type"] != "PRESENTER" for s in plan["scenes"]))
-        if needs_generated_visuals and supplied_visuals < sum(s["type"] != "PRESENTER" for s in plan["scenes"]):
+        if uncovered:
             if options.broll_provider == "seedance_2_6":
                 if not settings.higgsfield_api_key:
                     blockers.append("Configure HIGGSFIELD_API_KEY on the server for Seedance 2.6.")
                 warnings.append(f"Seedance 2.6 B-roll estimate: ${video_estimate:.2f} before cache savings and discounts.")
+            elif options.broll_provider == "kling_v3_4k":
+                if not settings.fal_api_key:
+                    blockers.append("Configure FAL_API_KEY on the server for Kling V3 4K.")
+                if video_estimate:
+                    warnings.append(f"Kling V3 4K B-roll estimate: ${video_estimate:.2f} before cache savings and discounts.")
             else:
                 ready = (bool(settings.fal_api_key) if settings.aivatar_image_provider == "fal_flux" else
                          bool(settings.runpod_api_key and settings.runpod_flux_endpoint_id and settings.r2_account_id
@@ -93,7 +113,7 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
     if presenter_estimate > options.budget_usd:
         blockers.append(f"The existing presenter guard estimates ${presenter_estimate:.2f}; increase the budget or reduce presenter coverage.")
     elif video_estimate + presenter_estimate > options.budget_usd:
-        blockers.append("Estimated Seedance and presenter costs exceed the project budget.")
+        blockers.append("Estimated B-roll and presenter costs exceed the project budget.")
     credit_estimate = render_credits(plan["duration"], options.mode == "demo")
     if credit_estimate:
         workspace = ensure_workspace(db)
@@ -101,8 +121,10 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
             blockers.append(f"Estimated delivery needs {credit_estimate.normalize():f} credits. Add credits before generating.")
     return {**plan, "blockers": blockers, "warnings": warnings, "ready": not blockers,
             "estimated_render_credits": float(credit_estimate),
+            "uncovered_visual_count": len(uncovered),
             "presenter_guard_estimate_usd": presenter_estimate,
-            "seedance_estimate_usd": video_estimate,
+            "seedance_estimate_usd": video_estimate if options.broll_provider == "seedance_2_6" else 0.0,
+            "kling_estimate_usd": video_estimate if options.broll_provider == "kling_v3_4k" else 0.0,
             "total_cost_usd": None, "cost_note": "Voice and visual costs are not quoted. Actual usage appears when providers report it."}
 
 
@@ -162,7 +184,8 @@ def generate(project_id: str, approval: Approval, db: Session = Depends(get_db))
         review = preflight(ProductionOptions(**p.production_json), db)
         if review["blockers"]:
             raise HTTPException(409, "; ".join(review["blockers"]))
-        return {"job_id": job_manager.enqueue_studio_render(p.id), "state": "QUEUED", "reused": False}
+        job_id = job_manager.enqueue_studio_render(p.id, approved_visual_count=review["uncovered_visual_count"])
+        return {"job_id": job_id, "state": "QUEUED", "reused": False}
 
 
 @router.get("/productions/{project_id}")

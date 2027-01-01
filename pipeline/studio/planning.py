@@ -4,7 +4,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 from typing import Literal
 from pipeline.render.profile import AspectRatio, Resolution
-from pipeline.providers.seedance import SeedanceProvider
+from pipeline.assets.broll import BROLL_PROVIDERS, request_duration
 
 class ProductionOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -31,7 +31,7 @@ class ProductionOptions(BaseModel):
     scene_direction_mode: Literal["manual", "assisted"] = "assisted"
     ugc_preset: Literal["standard", "creator_tutorial"] = "standard"
     asset_paths: list[str] = Field(default_factory=list, max_length=12)
-    broll_provider: Literal["default", "seedance_2_6"] = "default"
+    broll_provider: Literal["default", "seedance_2_6", "kling_v3_4k"] = "default"
     mode: Literal["production", "demo"] = "production"
 
     @model_validator(mode="after")
@@ -48,20 +48,29 @@ class ProductionOptions(BaseModel):
         return self
 
 
-def seedance_estimate(options: ProductionOptions, scenes: list[dict]) -> float:
+def uncovered_visuals(options: ProductionOptions, scenes: list[dict]) -> list[dict]:
+    return [s for s in scenes if s["type"] != "PRESENTER"][len(options.asset_paths):]
+
+
+def broll_estimate(options: ProductionOptions, scenes: list[dict]) -> float:
     """Estimate all uncovered B-roll before cache savings or account discounts."""
-    if options.mode != "production" or options.broll_provider != "seedance_2_6":
+    provider = BROLL_PROVIDERS.get(options.broll_provider)
+    if options.mode != "production" or not provider:
         return 0.0
-    visuals = [s for s in scenes if s["type"] != "PRESENTER"][len(options.asset_paths):]
-    return round(sum(SeedanceProvider.estimate(SeedanceProvider.parameters(
-        options.aspect_ratio, options.resolution, s["end"] - s["start"]
-    )["request"]) for s in visuals), 4)
+    return round(sum(provider.estimate(provider.parameters(
+        options.aspect_ratio, options.resolution, request_duration(s["start"], s["end"])
+    )["request"]) for s in uncovered_visuals(options, scenes)), 4)
 
 
 def build_plan(options: ProductionOptions, duration: float | None = None) -> dict:
     words = options.script.split()
     duration = duration or max(2.0, len(words) / options.words_per_minute * 60)
     count = min(len(words), max(1, math.ceil(duration / options.scene_seconds)))
+    if options.mode == "production" and options.broll_provider == "kling_v3_4k":
+        # Word-aligned cuts can exceed the provider's 15s limit even when
+        # the average shot fits. Keep every planned shot within that limit.
+        words_per_shot = max(1, math.floor(15 * len(words) / duration))
+        count = max(count, math.ceil(len(words) / words_per_shot))
     presenter_count = min(count, max(0, round(count * options.presenter_target)))
     if options.presenter_target > 0:
         presenter_count = max(1, presenter_count)

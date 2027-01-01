@@ -20,7 +20,7 @@ from pipeline.providers.fal import FalFluxProvider
 from pipeline.providers.images import FluxKleinProvider
 from pipeline.providers.mock import MockImageProvider, MockVideoProvider
 from pipeline.providers.video import LTXProvider
-from pipeline.providers.seedance import SeedanceProvider
+from pipeline.assets.broll import BROLL_PROVIDERS, request_duration
 from pipeline.render.ffmpeg import ffprobe, sha256
 from pipeline.render.graph import project_dirs, render_still_with_motion
 from pipeline.render.media import normalize_video, video_stream
@@ -44,12 +44,13 @@ def _source_contract(scene: Scene, strategy: str, aspect_ratio: str, resolution:
     width, height = dimensions(aspect_ratio, resolution)
     parameters = {"aspect_ratio": aspect_ratio, "resolution": resolution, "fps": DELIVERY_FPS,
                   "delivery_width": width, "delivery_height": height}
-    if strategy == "seedance_2_6" and not mock:
-        kind, provider, model = "video", SeedanceProvider.name, SeedanceProvider.model
-        sizing = SeedanceProvider.parameters(aspect_ratio, resolution, scene.end - scene.start)
+    if strategy in BROLL_PROVIDERS and not mock:
+        adapter = BROLL_PROVIDERS[strategy]
+        kind, provider, model = "video", adapter.name, adapter.model
+        sizing = adapter.parameters(aspect_ratio, resolution, request_duration(scene.start, scene.end))
         width, height = sizing["width"], sizing["height"]
         parameters["request"] = sizing["request"]
-    elif strategy in {"ltx_video", "seedance_2_6"}:
+    elif strategy == "ltx_video" or strategy in BROLL_PROVIDERS:
         provider = MockVideoProvider.name if mock else LTXProvider.name
         model = provider if mock else settings.aivatar_ltx_model
         parameters["duration"] = round(scene.end - scene.start, 3)
@@ -203,6 +204,7 @@ def _render_source(scene: Scene, source: Path, source_kind: str, output: Path, w
 
 def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, force: bool = False,
                            retry_failed: bool = False,
+                           approved_broll_provider: str | None = None,
                            scene_ids: set[str] | None = None) -> list[dict]:
     if not project.scenes:
         raise ValueError("Project must be planned first")
@@ -210,6 +212,14 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
         plan_visual_assets(db, project, mock=mock)
     dirs = project_dirs(settings.aivatar_workspace, project.id)
     options = project.production_json or {}
+    if not mock and options.get("mode") == "demo" and options.get("broll_provider") in BROLL_PROVIDERS:
+        raise ValueError("Demo projects cannot submit paid B-roll requests.")
+    # The legacy asset-batch endpoint doesn't pass a scene filter. Never
+    # replace a Studio upload with a generation, including forced batches.
+    if not mock and options.get("broll_provider") in BROLL_PROVIDERS and options.get("asset_paths"):
+        visuals = [s for s in project.scenes if s.type != "PRESENTER"]
+        uncovered = {s.id for s in visuals[len(options["asset_paths"]):]}
+        scene_ids = uncovered if scene_ids is None else scene_ids & uncovered
     aspect_ratio = options.get("aspect_ratio", project.aspect_ratio)
     resolution = options.get("resolution", project.resolution)
     width, height = dimensions(aspect_ratio, resolution)
@@ -230,8 +240,11 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
             strategy = scene.asset_strategy
             cached_strategy = (scene.layout_json or {}).get("cached_strategy") if strategy == "cache" else None
             generation_strategy = cached_strategy or strategy
-            if not mock and options.get("broll_provider") == "seedance_2_6":
-                generation_strategy = "seedance_2_6"
+            if not mock and options.get("broll_provider") in BROLL_PROVIDERS:
+                generation_strategy = options["broll_provider"]
+            elif not mock and generation_strategy == "kling_v3_4k":
+                raise ValueError("Select Kling 4K in Studio before generating paid Kling footage.")
+            adapter = None if mock else BROLL_PROVIDERS.get(generation_strategy)
             # Recompute even for a saved cache plan: tier, mock mode or provider may have changed.
             source_kind, provider_name, model, params, key = _source_contract(
                 scene, generation_strategy, aspect_ratio, resolution, mock=mock,
@@ -247,10 +260,15 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
                 _record_cache_hit(db, key)
                 source_provider = f"cache:{cache_hit.metadata.get('provider', provider_name)}"
             else:
-                if provider_name == SeedanceProvider.name:
+                if adapter:
+                    # Legacy batches may reuse a cache hit but only Studio can
+                    # authorize new requests after its budget and coverage checks.
+                    if scene_ids is None or generation_strategy != approved_broll_provider:
+                        raise ValueError("Review and approve paid B-roll generation in Studio.")
                     with resource_limits.reserve("video_gpu"):
-                        provider_result = SeedanceProvider().generate(
-                            scene.visual_prompt, duration, dirs["videos"] / f"scene_{scene.ordinal:03}" / key,
+                        provider_result = adapter().generate(
+                            scene.visual_prompt, request_duration(scene.start, scene.end),
+                            dirs["videos"] / f"scene_{scene.ordinal:03}" / key,
                             aspect_ratio=aspect_ratio, resolution=resolution, retry_failed=retry_failed,
                         )
                 elif source_kind == "video":
@@ -292,7 +310,7 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
 
             stream = video_stream(ffprobe(local_source))
             quality = source_quality(stream, width, height, requested)
-            if provider_name == SeedanceProvider.name:
+            if adapter:
                 receipt = provider_result.metadata if provider_result else cache_hit.metadata.get("source_quality", {})
                 quality.update(model=model, request_id=receipt.get("request_id"), request=params["request"])
             if source_kind == "image":
