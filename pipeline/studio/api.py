@@ -5,8 +5,8 @@ import shutil
 from pathlib import Path
 from threading import Lock
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, field_validator
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from pipeline.core.config import settings
@@ -16,7 +16,9 @@ from pipeline.models.entities import Channel, Avatar, Project, Job, RenderHistor
 from pipeline.storage.db import get_db
 from pipeline.models.schemas import AvatarCreate
 from pipeline.product import ConsentStatus, Niche, ProductionMode, profile_catalog
-from pipeline.studio.planning import ProductionOptions, build_plan, broll_estimate, uncovered_visuals
+from pipeline.director.editorial import PlanChanged
+from pipeline.studio.planning import ProductionOptions, build_plan, broll_estimate, export_plan, uncovered_visuals
+from pipeline.studio.shot_budget import presenter_count, presenter_estimate as estimate_presenter, require_shot_budget
 from pipeline.studio.commercial import router as commercial_router, commercial_status, ensure_workspace
 from pipeline.studio.credits import bucket_balances
 from pipeline.studio.render_billing import render_credits
@@ -34,7 +36,7 @@ def row(item):
     return {column.name: getattr(item, column.name) for column in item.__table__.columns}
 
 
-def preflight(options: ProductionOptions, db: Session) -> dict:
+def preflight(options: ProductionOptions, db: Session, *, measured_plan: dict | None = None) -> dict:
     channel = db.get(Channel, options.channel_id)
     if not channel:
         raise HTTPException(404, "Channel not found")
@@ -43,8 +45,7 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
         raise HTTPException(422, "Choose a character belonging to this channel")
     blockers, warnings = [], []
     narration_seconds = None
-    if (options.mode == "production" and options.broll_provider in BROLL_PROVIDERS
-            and options.narration_path and Path(options.narration_path).is_file()):
+    if not measured_plan and options.mode == "production" and options.narration_path and Path(options.narration_path).is_file():
         try:
             narration_seconds = audio_duration(Path(options.narration_path))
             if not math.isfinite(narration_seconds) or narration_seconds <= 0:
@@ -52,7 +53,12 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             narration_seconds = None
             warnings.append("Could not measure narration. B-roll estimates use script timing.")
-    plan = build_plan(options, narration_seconds)
+    try:
+        plan = measured_plan or build_plan(options, narration_seconds)
+    except PlanChanged as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     uncovered = uncovered_visuals(options, plan["scenes"])
     try:
         video_estimate = broll_estimate(options, plan["scenes"])
@@ -71,8 +77,8 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
     else:
         if not avatar and (plan["presenter_seconds"] > 0 or not options.narration_path):
             blockers.append("Choose an authorized character or upload narration for a voiceover-only project.")
-        if options.narration_path:
-            if not Path(options.narration_path).is_file():
+        if options.narration_path or measured_plan:
+            if not measured_plan and not Path(options.narration_path).is_file():
                 blockers.append("The narration file is missing.")
         else:
             voice = avatar.voice_provider if avatar else (channel.settings_json or {}).get("voice_provider", "ai33")
@@ -116,11 +122,10 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
                     blockers.append("Configure the selected supporting-image provider (fal.ai or RunPod with R2).")
         warnings.append("Provider pricing and duration can vary. Budget is a local planning guard, not a provider billing cap.")
     # Existing presenter adapter uses a conservative per-call minute estimate. Never label it a quotation.
-    presenter_estimate = sum(4 * math.ceil((s['end'] - s['start']) / 60)
-                             for s in plan['scenes'] if s['type'] != 'FULL_VISUAL') if options.mode == 'production' else 0
+    presenter_estimate = estimate_presenter(options, plan["scenes"])
     if presenter_estimate > options.budget_usd:
         blockers.append(f"The existing presenter guard estimates ${presenter_estimate:.2f}; increase the budget or reduce presenter coverage.")
-    elif video_estimate + presenter_estimate > options.budget_usd:
+    elif round(video_estimate + presenter_estimate, 4) > options.budget_usd:
         blockers.append("Estimated B-roll and presenter costs exceed the project budget.")
     credit_estimate = render_credits(plan["duration"], options.mode == "demo")
     if credit_estimate:
@@ -129,7 +134,7 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
             blockers.append(f"Estimated delivery needs {credit_estimate.normalize():f} credits. Add credits before generating.")
     return {**plan, "blockers": blockers, "warnings": warnings, "ready": not blockers,
             "estimated_render_credits": float(credit_estimate),
-            "uncovered_visual_count": len(uncovered),
+            "uncovered_visual_count": len(uncovered), "presenter_count": presenter_count(plan["scenes"]),
             "presenter_guard_estimate_usd": presenter_estimate,
             "seedance_estimate_usd": video_estimate if options.broll_provider == "seedance_2_6" else 0.0,
             "kling_estimate_usd": video_estimate if options.broll_provider == "kling_v3_4k" else 0.0,
@@ -167,14 +172,60 @@ def save_production(options: ProductionOptions, db: Session = Depends(get_db)):
     p = Project(channel_id=options.channel_id, avatar_id=options.avatar_id, name=options.name,
                 script=options.script, expected_duration=review["duration"], presenter_target=options.presenter_target,
                 resolution=options.resolution, aspect_ratio=options.aspect_ratio, budget_usd=options.budget_usd,
-                production_json=options.model_dump(), state="CREATED")
+                production_json={**options.model_dump(), "review_duration": review["duration"]}, state="CREATED")
     db.add(p); db.commit(); db.refresh(p)
     return {"project": row(p), "review": review}
 
 
 class Approval(BaseModel):
+    model_config = ConfigDict(strict=True)
     approved: bool
     reviewed_visual_count: int | None = Field(default=None, ge=0)
+    reviewed_presenter_count: int | None = Field(default=None, ge=0)
+    reviewed_broll_estimate_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    reviewed_plan_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    reviewed_recut_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
+def _review_saved(db: Session, project: Project, options: ProductionOptions) -> dict:
+    from pipeline.studio.production import check_saved_shots, latest_asset, recorded_plan
+
+    errors = authorization_errors(db, project)
+    if errors:
+        raise HTTPException(409, "; ".join(errors))
+    # A provider can deliver a longer reading than the estimate. Review the
+    # existing master so a price change never requires buying that voice twice.
+    master = latest_asset(db, project.id, "master_audio")
+    if not master or options.director_version != 3:
+        return preflight(options, db)
+    if not Path(master.path).is_file() or not master.duration:
+        raise HTTPException(409, "Saved narration is unavailable. Review a new draft before generating speech.")
+    try:
+        plan = recorded_plan(options, master)
+        if project.scenes and plan.get("plan_id"):
+            check_saved_shots(project.scenes, plan)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    review = preflight(options, db, measured_plan=plan)
+    if plan.get("recut_id"):
+        omitted = plan["omitted_edit_ordinals"]
+        if omitted:
+            numbers = ", ".join(map(str, omitted))
+            review["warnings"].append(
+                f"The new cuts leave out edits from original shot numbers {numbers}. "
+                "The original draft retains those edits. Check the revised direction before approving."
+            )
+        else:
+            review["warnings"].append("The cuts changed. All edits still match their original narration.")
+    return review
+
+
+@router.get("/productions/{project_id}/review")
+def review_saved_project(project_id: str, db: Session = Depends(get_db)):
+    project = db.get(Project, project_id)
+    if not project or not project.production_json:
+        raise HTTPException(404, "Channel Studio production not found")
+    return _review_saved(db, project, ProductionOptions.from_saved(project.production_json))
 
 
 @router.post("/productions/{project_id}/generate")
@@ -191,24 +242,34 @@ def generate(project_id: str, approval: Approval, db: Session = Depends(get_db))
             return {"job_id": active.id, "state": active.state, "reused": True}
         if p.state == "COMPLETED":
             raise HTTPException(409, "This production is complete. Save a new draft to create another version.")
-        errors = authorization_errors(db, p)
-        if errors:
-            raise HTTPException(409, "; ".join(errors))
-        options = ProductionOptions(**p.production_json)
-        review = preflight(options, db)
+        options = ProductionOptions.from_saved(p.production_json)
+        review = _review_saved(db, p, options)
         if review["blockers"]:
             raise HTTPException(409, "; ".join(review["blockers"]))
-        count = review["uncovered_visual_count"]
-        if options.mode == "production" and options.broll_provider in BROLL_PROVIDERS:
-            # Narration can change between the displayed plan, saving the draft and queueing.
-            reviewed = approval.reviewed_visual_count
-            if reviewed is None:
-                # Older clients approved the plan saved with the draft.
-                saved = build_plan(options, p.expected_duration)
-                reviewed = len(uncovered_visuals(options, saved["scenes"]))
-            if count > reviewed:
-                raise HTTPException(409, "Narration needs additional paid B-roll. Review the updated plan first.")
-        job_id = job_manager.enqueue_studio_render(p.id, approved_visual_count=count)
+        recut_id = review.get("recut_id")
+        if approval.reviewed_recut_id != recut_id or (recut_id and None in (
+            approval.reviewed_plan_id, approval.reviewed_visual_count, approval.reviewed_presenter_count,
+            approval.reviewed_broll_estimate_usd,
+        )):
+            raise HTTPException(409, "Review and approve the revised shots and costs for the saved recording.")
+        if approval.reviewed_plan_id and approval.reviewed_plan_id != review.get("plan_id"):
+            raise HTTPException(409, "The reviewed shot plan changed. Review the new plan before generating.")
+        try:
+            require_shot_budget(options, review["scenes"],
+                                approved_visual_count=approval.reviewed_visual_count,
+                                approved_presenter_count=approval.reviewed_presenter_count,
+                                approved_broll_estimate_usd=approval.reviewed_broll_estimate_usd,
+                                expected_duration=options.review_duration or p.expected_duration)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        limits = {"approved_visual_count": review["uncovered_visual_count"]}
+        if recut_id:
+            limits["approved_recut_id"] = recut_id
+        if approval.reviewed_broll_estimate_usd is not None:
+            limits["approved_broll_estimate_usd"] = review["kling_estimate_usd"] + review["seedance_estimate_usd"]
+        if review["presenter_count"]:
+            limits["approved_presenter_count"] = review["presenter_count"]
+        job_id = job_manager.enqueue_studio_render(p.id, **limits)
         return {"job_id": job_id, "state": "QUEUED", "reused": False}
 
 
@@ -236,6 +297,15 @@ def download(project_id: str, kind: str, db: Session = Depends(get_db)):
     relative, media_type = allowed[kind]
     base = (settings.aivatar_workspace / "projects" / project_id).resolve()
     path = base / relative
+    if kind == "plan" and not path.is_file() and (project.production_json or {}).get("director_version") == 3:
+        options = ProductionOptions.from_saved(project.production_json)
+        try:
+            plan = build_plan(options, options.review_duration or project.expected_duration)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return JSONResponse(export_plan(options, plan), headers={
+            "Content-Disposition": f'attachment; filename="aivatar-{project_id[:8]}-shot-plan.json"'
+        })
     if not path.is_file():
         raise HTTPException(404, "Export is not ready")
     return FileResponse(path, media_type=media_type, filename=f"aivatar-{project_id[:8]}-{path.name}")

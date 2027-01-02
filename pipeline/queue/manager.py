@@ -11,6 +11,7 @@ from pipeline.assets.service import generate_visual_assets
 from pipeline.core.config import settings
 from pipeline.core.enums import JobState
 from pipeline.core.services import run_authorized_presenter_render, run_mock_render
+from pipeline.director.editorial import PlanChanged
 from pipeline.models.entities import Job, Project, Scene
 from pipeline.presenter.service import generate_presenter_for_scene, generate_presenter_scenes
 from pipeline.queue.resources import resource_limits
@@ -134,11 +135,22 @@ class JobManager:
         self._submit(job_id)
         return job_id
 
-    def enqueue_studio_render(self, project_id: str, *, approved_visual_count: int | None = None) -> str:
-        """Queue an approved Channel Studio production run."""
-        job_id = self._create_job(project_id, "studio_render", {
+    def enqueue_studio_render(self, project_id: str, *, approved_visual_count: int | None = None,
+                              approved_presenter_count: int | None = None,
+                              approved_broll_estimate_usd: float | None = None,
+                              approved_recut_id: str | None = None) -> str:
+        """Pin approved limits before a worker can start, including zero-host jobs."""
+        if approved_visual_count is not None and approved_presenter_count is None:
+            approved_presenter_count = 0
+        payload = {
             "retry_failed": True, "approved_visual_count": approved_visual_count,
-        })
+            "approved_presenter_count": approved_presenter_count,
+        }
+        if approved_recut_id:
+            payload["approved_recut_id"] = approved_recut_id
+        if approved_broll_estimate_usd is not None:
+            payload["approved_broll_estimate_usd"] = approved_broll_estimate_usd
+        job_id = self._create_job(project_id, "studio_render", payload)
         self._submit(job_id)
         return job_id
 
@@ -235,6 +247,8 @@ class JobManager:
             job.state = JobState.CANCELLED.value
         else:
             job.state = JobState.FAILED.value
+        if isinstance(exc, PlanChanged) and job.kind == "studio_render":
+            job.payload_json = {**(job.payload_json or {}), "needs_plan_review": True}
         job.error = str(exc)
         job.heartbeat_at = datetime.now(timezone.utc)
         job.finished_at = datetime.now(timezone.utc)

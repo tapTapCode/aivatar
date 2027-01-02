@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from pipeline.core.config import settings
 from pipeline.models.entities import Asset, Project, WorkspaceAccount, WorkspaceMember, WorkspaceSubscription
@@ -32,7 +33,16 @@ def ensure_workspace(db: Session) -> WorkspaceAccount:
         return account
     account = WorkspaceAccount(name="Local Studio", owner_email="editor@aivatar.local")
     db.add(account)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        # Two tabs can open Studio simultaneously on the first launch. Only the
+        # winner of the unique insert creates the allowance and owner records.
+        db.rollback()
+        winner = db.scalar(select(WorkspaceAccount).where(WorkspaceAccount.name == "Local Studio"))
+        if winner is None:
+            raise
+        return winner
     db.add(WorkspaceMember(workspace_id=account.id, email=account.owner_email, role="owner"))
     if settings.aivatar_default_credits > 0 and settings.aivatar_auth_mode == "local":
         grant_credits(db, account.id, Decimal(str(settings.aivatar_default_credits)),
@@ -251,21 +261,26 @@ def preview_file(preview_id: str, filename: str, db: Session = Depends(get_db)):
 class DirectionRequest(BaseModel):
     script: str = Field(min_length=1, max_length=100000)
     visual_style: str = Field(default="cinematic documentary", max_length=1000)
-    scene_seconds: int = Field(default=12, ge=5, le=15)
+    scene_seconds: int = Field(default=5, ge=3, le=15)
 
 
 @router.post("/scene-direction")
 def scene_direction(payload: DirectionRequest):
-    """Create an inspectable first-pass scene direction without sending script data to a vendor."""
-    words = payload.script.split()
-    count = max(1, min(24, (len(words) + 39) // 40))
-    scenes = []
-    for i in range(count):
-        chunk = words[i * len(words) // count:(i + 1) * len(words) // count]
-        narration = " ".join(chunk)
-        focus = "presenter close-up" if i == 0 or i == count - 1 else "supporting b-roll with gentle motion"
-        scenes.append({"ordinal": i + 1, "narration": narration, "direction": f"{focus}; {payload.visual_style}; clean composition; no generated text"})
-    return {"mode": "assisted", "scenes": scenes, "note": "Review the suggestions before generating; the script is unchanged."}
+    """Use the same offline director as the full Studio review."""
+    from pipeline.studio.planning import ProductionOptions, build_plan
+
+    try:
+        plan = build_plan(ProductionOptions(channel_id="preview", name="Preview", mode="demo",
+                                            **payload.model_dump()))
+    except ValueError as exc:
+        raise HTTPException(422, "Check the script and pacing before reviewing direction.") from exc
+    for scene in plan["scenes"]:
+        if "plan_id" not in plan:
+            scene["direction"] = scene["visual_prompt"]
+            continue
+        label = "presenter close-up" if scene["type"] == "PRESENTER" else scene["camera"]
+        scene["direction"] = f"{label}. {scene['intent']} {scene['action']}"
+    return {**plan, "mode": "assisted", "note": "Review the suggested shots before generating."}
 
 
 @router.get("/music/recommend")

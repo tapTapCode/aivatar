@@ -109,7 +109,7 @@ def main() -> int:
             db.add(project)
             db.commit()
         if project.state != "COMPLETED":
-            options = ProductionOptions(**project.production_json)
+            options = ProductionOptions.from_saved(project.production_json)
             if options.broll_provider != selection:
                 raise ValueError("Saved project uses a different provider")
             review = preflight(options, db)

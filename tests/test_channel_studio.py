@@ -228,7 +228,10 @@ def test_production_billing_uses_finished_runtime_and_debits_once(studio, tmp_pa
                "resolution": "720p", "captions": False}
     draft = client.post("/studio/productions", json=options).json()
     project_id = draft["project"]["id"]
-    assert draft["review"]["estimated_render_credits"] == 2.0
+    # Studio now measures imported audio for every provider. Change the source
+    # after review to keep testing settlement against the actual runtime.
+    assert draft["review"]["estimated_render_credits"] == 3.0
+    run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", str(narration)])
     assert not draft["review"]["ready"]
     delivery = f"/studio/productions/{project_id}/files/video"
     with Session(engine) as db:
@@ -250,7 +253,7 @@ def test_production_billing_uses_finished_runtime_and_debits_once(studio, tmp_pa
         assert job.state == "COMPLETED"
         assert job.payload_json["result"] == result
         expected = render_credits(result["duration"], False)
-        assert result["render_credits"] == float(expected) > 2
+        assert result["render_credits"] == float(expected) > draft["review"]["estimated_render_credits"]
         assert settle_render(db, project_id, expected) == float(expected)
         db.commit()
     assert client.get(credits).json() == {"monthly": 0, "pack": float(12 - expected), "total": float(12 - expected)}

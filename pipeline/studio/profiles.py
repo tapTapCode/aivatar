@@ -42,6 +42,10 @@ def project_avatar(db: Session, project: Project) -> Avatar | None:
 
 def resolve_profiles(options: ProductionOptions, db: Session) -> ProductionOptions:
     """Only public plan/save requests enter here. Workers consume the saved settings verbatim."""
+    if options.director_version != 3:
+        raise HTTPException(422, "New drafts must use the current editorial director")
+    if options.review_duration is not None:
+        raise HTTPException(422, "Review timing is managed by Studio")
     if options.profile_snapshot:
         raise HTTPException(422, "Profile snapshots are managed by Studio")
     channel = db.get(Channel, options.channel_id)

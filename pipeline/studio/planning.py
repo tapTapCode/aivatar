@@ -6,6 +6,11 @@ from typing import Literal
 from pipeline.render.profile import AspectRatio, Resolution
 from pipeline.assets.broll import BROLL_PROVIDERS, request_duration
 from pipeline.studio.profile_fields import StudioLayout
+from pipeline.director.beats import segment_beats
+from pipeline.director.direction import default_exclusions, direct_shot
+from pipeline.director.editorial import SCHEMA, PlanChanged, ShotEdit, plan_identity, presenter_indices, primary_beat
+from pipeline.director.timing import retime_reviewed, shot_windows
+from pipeline.director.prompts import visual_prompt
 
 
 class ProductionOptions(BaseModel):
@@ -15,7 +20,12 @@ class ProductionOptions(BaseModel):
     name: str = Field(min_length=1, max_length=220)
     script: str = Field(min_length=1, max_length=100000)
     words_per_minute: int = Field(default=145, ge=80, le=220)
-    scene_seconds: int = Field(default=12, ge=5, le=15)
+    # Retain 7–15s values when reading older drafts. Studio offers 3–6s targets.
+    scene_seconds: int = Field(default=5, ge=3, le=15)
+    director_version: Literal[1, 3] = 3
+    review_duration: float | None = Field(default=None, gt=0, le=7200)
+    edit_plan_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    shot_edits: list[ShotEdit] = Field(default_factory=list, max_length=2400)
     presenter_target: float = Field(default=.30, ge=0, le=1)
     layout: StudioLayout = "auto"
     audience: str = Field(default="", max_length=500)
@@ -42,8 +52,17 @@ class ProductionOptions(BaseModel):
     broll_provider: Literal["default", "seedance_2_6", "kling_v3_4k"] = "default"
     mode: Literal["production", "demo"] = "production"
 
+    @classmethod
+    def from_saved(cls, data: dict):
+        # Do not multiply provider calls when an existing, approved job resumes.
+        return cls.model_validate({"director_version": 1, "scene_seconds": 12, **data})
+
     @model_validator(mode="after")
     def validate_text(self):
+        if self.shot_edits and (not self.edit_plan_id or self.director_version != 3):
+            raise ValueError("Review the shot plan before editing it")
+        if len({e.ordinal for e in self.shot_edits}) != len(self.shot_edits):
+            raise ValueError("Combine edits for the same shot")
         self.name = self.name.strip()
         self.script = self.script.strip()
         if not self.name or not self.script:
@@ -104,7 +123,7 @@ def _visual_direction(options: ProductionOptions) -> str:
     return direction
 
 
-def build_plan(options: ProductionOptions, duration: float | None = None) -> dict:
+def _legacy_plan(options: ProductionOptions, duration: float | None = None) -> dict:
     words = options.script.split()
     duration = duration or max(2.0, len(words) / options.words_per_minute * 60)
     count = min(len(words), max(1, math.ceil(duration / options.scene_seconds)))
@@ -138,3 +157,120 @@ def build_plan(options: ProductionOptions, duration: float | None = None) -> dic
             "presenter_seconds": round(presenter_seconds, 2),
             "timing_note": "Estimated at the selected speaking rate; timing is rebuilt from generated narration. Script is preserved."}
 
+
+
+def build_plan(options: ProductionOptions, duration: float | None = None, *,
+               word_times: list[dict] | None = None, rendering: bool = False) -> dict:
+    # Legacy clients explicitly requested longer takes. Splitting those could
+    # multiply the number of provider calls on a previously approved project.
+    if options.director_version == 1 or options.scene_seconds > 6:
+        if options.shot_edits:
+            raise ValueError("Choose a 3–6 second pace before editing individual shots")
+        return _legacy_plan(options, duration)
+    word_count = len(options.script.split())
+    if duration is None:
+        duration = max(2.0, word_count / options.words_per_minute * 60)
+    if not 0 < duration <= 7200:
+        raise ValueError("Narration duration must be positive and at most two hours")
+    duration = max(0.001, round(duration, 3))
+    beats = segment_beats(options.script)
+    if rendering and options.shot_edits and options.review_duration:
+        shots = shot_windows(options.script, beats, options.review_duration, options.scene_seconds)
+        retime_reviewed(shots, options.script, duration, word_times)
+    else:
+        shots = shot_windows(options.script, beats, duration, options.scene_seconds, word_times=word_times)
+    for shot in shots:
+        shot["beat_kind"] = primary_beat(shot, beats)["kind"]
+    hosts = presenter_indices(shots, options.presenter_target, options.layout)
+    first = min(hosts, default=-1)
+    last = max(hosts, default=-1)
+    for i, shot in enumerate(shots):
+        kind, layout, role = "FULL_VISUAL", {}, "demonstrate"
+        if i in hosts:
+            # A two-shot all-host auto sequence still needs a demonstration.
+            endpoint = i in {first, last} and not (i == 1 and len(shots) == len(hosts) == 2)
+            kind, layout = _host_layout(options, endpoint)
+            if i == first:
+                role = "establish"
+            elif i == last:
+                role = "return" if len(hosts) < len(shots) else "conclude"
+            else:
+                role = "interpret"
+        shot.update(ordinal=i + 1, type=kind, layout_json=layout, role=role, aspect_ratio=options.aspect_ratio,
+                    duration=round(shot["end"] - shot["start"], 3))
+    identity = plan_identity(options, shots)
+    edits = {edit.ordinal: edit.changes() for edit in options.shot_edits}
+    if edits and (identity != options.edit_plan_id or max(edits) > len(shots)):
+        raise PlanChanged("Narration or layout changed the shot boundaries. Review the new plan before applying edits.")
+    style = _visual_direction(options)
+    for beat in beats:
+        beat["shot_ordinals"] = []
+        beat["roles"] = []
+    for shot in shots:
+        covered = [beats[i - 1] for i in shot["beat_ids"]]
+        for beat in covered:
+            beat["shot_ordinals"].append(shot["ordinal"])
+            if shot["role"] not in beat["roles"]:
+                beat["roles"].append(shot["role"])
+        # A split or inset needs a visual demonstration alongside the speaking host.
+        shot.update(direct_shot(
+            shot["narration"], context=" ".join(b["text"] for b in covered),
+            beat_kind=shot["beat_kind"], role=shot["role"] if shot["type"] == "PRESENTER" else "demonstrate",
+            aspect_ratio=options.aspect_ratio, ordinal=shot["ordinal"],
+        ))
+        overrides = edits.get(shot["ordinal"], {})
+        shot.update(overrides)
+        if "source_preference" in overrides and "must_avoid" not in overrides:
+            shot["must_avoid"] = default_exclusions(shot["source_preference"])
+        shot["edited_fields"] = sorted(overrides)
+        shot["visual_prompt"] = visual_prompt(shot, style)
+    return {
+        "schema": SCHEMA, "plan_id": identity, "duration": round(duration, 3),
+        "word_count": word_count, "beats": beats, "scenes": shots,
+        "presenter_seconds": round(sum(shots[i]["duration"] for i in hosts), 3),
+        "timing_note": "Cuts follow narration beats and are timed again against the recorded narration.",
+    }
+
+
+def recut_recording(options: ProductionOptions, duration: float, words: list[dict] | None) -> dict:
+    """Rebuild infeasible cuts without moving a manual edit to unrelated speech."""
+    # Validate the original edit anchors first. Never repair a stale draft by guessing.
+    original = build_plan(options, options.review_duration)
+    fresh = options.model_copy(update={"shot_edits": [], "edit_plan_id": None, "review_duration": None})
+    plan = build_plan(fresh, duration, word_times=words)
+
+    def anchor(shot):
+        return shot["start_word"], shot["end_word"], shot["type"], shot["role"], tuple(shot["beat_ids"])
+
+    destinations = {anchor(s): s["ordinal"] for s in plan["scenes"] if s["narration"]}
+    kept, omitted = [], []
+    for edit in options.shot_edits:
+        ordinal = destinations.get(anchor(original["scenes"][edit.ordinal - 1]))
+        if ordinal is None:
+            omitted.append(edit.ordinal)
+        else:
+            kept.append(edit.model_copy(update={"ordinal": ordinal}))
+    if kept:
+        revised = fresh.model_copy(update={"edit_plan_id": plan["plan_id"], "shot_edits": kept})
+        plan = build_plan(revised, duration, word_times=words)
+    plan["omitted_edit_ordinals"] = omitted
+    return plan
+
+
+def export_plan(options: ProductionOptions, plan: dict, scenes=None) -> dict:
+    """Exclude storage paths, provider identities and credentials from editable exports."""
+    refs = {key: {field: value[field] for field in ("id", "name", "revision")}
+            for key, value in options.profile_snapshot.items() if value}
+    data = {k: plan[k] for k in ("schema", "plan_id", "beats", "duration", "scenes") if k in plan}
+    data.update(name=options.name, mode=options.mode, script=options.script, profiles=refs,
+                layout=options.layout, aspect_ratio=options.aspect_ratio, scene_seconds=options.scene_seconds,
+                narration_tone=options.narration_tone, audience=options.audience)
+    if scenes is not None:
+        # Source the final prompt and layout from the actual rendered scene records.
+        data["scenes"] = [{
+            **(s.layout_json or {}).get("editorial", {}),
+            "ordinal": s.ordinal, "start": s.start, "end": s.end, "type": s.type,
+            "duration": round(s.end - s.start, 3), "motion": s.motion,
+            "narration": (s.layout_json or {}).get("narration", ""), "visual_prompt": s.visual_prompt,
+        } for s in scenes]
+    return data

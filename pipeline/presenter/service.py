@@ -10,6 +10,7 @@ from pipeline.audio.master import cut_audio_segment
 from pipeline.core.config import settings
 from pipeline.studio.authorization import LOCAL_PRESENTERS, require_cached_presenter, require_presenter
 from pipeline.core.credit_guard import assert_project_budget
+from pipeline.director.prompts import presenter_prompt
 from pipeline.models.entities import Asset, CostEntry, Project, Scene
 from pipeline.providers.base import ProviderUnavailable
 from pipeline.providers.registry import presenter_provider
@@ -66,12 +67,15 @@ def _presenter_prompt(character: dict, scene: Scene) -> str:
         "Natural front-facing presenter speaking to camera with realistic blinking and subtle head movement."
     )
     directions = [
-        f"{field.title()}: {character[field]}."
+        f"{field.title()}: {character[field]}"
         for field in ("persona", "appearance", "wardrobe", "background", "framing", "consistency")
         if character.get(field)
     ]
+    shot = (getattr(scene, "layout_json", None) or {}).get("editorial")
+    if isinstance(shot, dict) and shot.get("role"):
+        return presenter_prompt(shot, scene.type, directions, motion)
     scene_motion = scene.motion.replace("_", " ") if scene.motion else "subtle natural movement"
-    return " ".join([*directions, motion, f"Scene movement: {scene_motion}.",
+    return " ".join([*(d + "." for d in directions), motion, f"Scene movement: {scene_motion}.",
                      "Preserve the same face, hair, clothing, framing and identity across scenes.",
                      "Keep the mouth aligned to the supplied speech audio."])
 

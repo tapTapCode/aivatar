@@ -189,10 +189,17 @@ def generate_voice(project_id: str, payload: VoiceGenerateRequest, db: Session=D
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(409,str(exc)) from exc
 
+def _require_legacy_project(project: Project) -> None:
+    # Keep the reviewed narration, prompt, provider counts and exported plan together.
+    if (project.production_json or {}).get("director_version") == 3:
+        raise HTTPException(409, "Edit and approve this shot plan in Channel Studio.")
+
+
 @app.post("/projects/{project_id}/plan")
 def plan(project_id: str, db: Session=Depends(get_db)):
     p=db.get(Project,project_id)
     if not p: raise HTTPException(404,"Project not found")
+    _require_legacy_project(p)
     try: rows=create_plan(db,p)
     except ValueError as exc: raise HTTPException(409,str(exc)) from exc
     return {"project_id":p.id,"presenter_actual":p.presenter_actual,"scenes":[obj(s) for s in rows]}
@@ -201,6 +208,7 @@ def plan(project_id: str, db: Session=Depends(get_db)):
 def visual_plan(project_id: str, payload: VisualPlanRequest, db: Session=Depends(get_db)):
     p=db.get(Project,project_id)
     if not p: raise HTTPException(404,"Project not found")
+    _require_legacy_project(p)
     if payload.budget_usd is not None:
         p.budget_usd=payload.budget_usd; db.commit(); db.refresh(p)
     try:
@@ -212,6 +220,7 @@ def visual_plan(project_id: str, payload: VisualPlanRequest, db: Session=Depends
 def generate_assets(project_id: str, payload: AssetGenerateRequest, db: Session=Depends(get_db)):
     p=db.get(Project,project_id)
     if not p: raise HTTPException(404,"Project not found")
+    _require_legacy_project(p)
     if not p.scenes: raise HTTPException(409,"Project must be planned first")
     return {"job_id":job_manager.enqueue_asset_batch(project_id,mock=payload.mock,force=payload.force),"state":"QUEUED"}
 
@@ -241,6 +250,7 @@ def update_scene(scene_id: str, payload: SceneUpdate, x_aivatar_operator: str | 
     if not s: raise HTTPException(404,"Scene not found")
     project=db.get(Project,s.project_id)
     if not project: raise HTTPException(404,"Project not found")
+    _require_legacy_project(project)
     try:
         assert_project_editable(project,x_aivatar_operator)
     except ValueError as exc:
@@ -263,6 +273,7 @@ def generate_presenters(project_id: str, payload: PresenterBatchRequest, db: Ses
     if not project: raise HTTPException(404,"Project not found")
     if not project.avatar_id and (payload.provider or "") not in {"mock_presenter"}:
         raise HTTPException(409,"Project has no selected avatar")
+    _require_legacy_project(project)
     _check_presenter_permissions(db, project, payload.provider)
     return {
         "job_id": job_manager.enqueue_presenter_batch(
@@ -279,6 +290,7 @@ def generate_scene_presenter(scene_id: str, payload: PresenterGenerateRequest, d
     if not project: raise HTTPException(404,"Project not found")
     if scene.type not in {"PRESENTER","SPLIT","PIP"}:
         raise HTTPException(409,"Scene does not contain a presenter")
+    _require_legacy_project(project)
     _check_presenter_permissions(db, project, "manual_presenter_import" if payload.manual_clip_path else payload.provider)
     return {
         "job_id": job_manager.enqueue_presenter_scene(
@@ -302,7 +314,9 @@ def preview_scene(scene_id: str, payload: ScenePreviewRequest, db: Session=Depen
 
 @app.post("/projects/{project_id}/render-mock")
 def render_mock(project_id: str, db: Session=Depends(get_db)):
-    if not db.get(Project,project_id): raise HTTPException(404,"Project not found")
+    project = db.get(Project, project_id)
+    if not project: raise HTTPException(404,"Project not found")
+    _require_legacy_project(project)
     return {"job_id":job_manager.enqueue_mock_render(project_id),"state":"QUEUED"}
 
 @app.post("/projects/{project_id}/render-presenter")
@@ -310,6 +324,7 @@ def render_presenter(project_id: str, force: bool = False, db: Session=Depends(g
     project = db.get(Project, project_id)
     if not project:
         raise HTTPException(404, "Project not found")
+    _require_legacy_project(project)
     _check_presenter_permissions(db, project, None)
     return {"job_id": job_manager.enqueue_presenter_render(project_id, force=force), "state": "QUEUED", "force": force}
 
