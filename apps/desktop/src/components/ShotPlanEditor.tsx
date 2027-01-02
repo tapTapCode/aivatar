@@ -158,7 +158,13 @@ const ShotRow = memo(function ShotRow({ shot, edit, open, select }: {
       onClick={() => select(open ? null : shot.ordinal)}>
       {content}
       <span className="cs-shot-toggle">{open ? "Close" : "Edit"}</span>
-    </button> : <div className="cs-shot-row">{content}</div>}
+    </button> : <>
+      <div className="cs-shot-row">{content}</div>
+      <details className="cs-shot-context">
+        <summary>Review direction for shot {shot.ordinal}</summary>
+        {fields.map(key => <p key={key}><strong>{labels[key]}</strong> · {pretty(shot[key])}</p>)}
+      </details>
+    </>}
   </li>;
 });
 

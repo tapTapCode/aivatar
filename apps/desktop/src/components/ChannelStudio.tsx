@@ -11,9 +11,10 @@ import {
 } from "./StudioProfiles";
 
 type Production = { id: string; channel_id: string; name: string; script: string; state: string; error?: string; expected_duration: number; final_duration?: number; production_json: Record<string, any> };
-type Job = { id: string; project_id: string; state: string; progress: number; error?: string; attempts: number; max_attempts: number; payload_json: {stage?: string} };
+type Job = { id: string; project_id: string; state: string; progress: number; error?: string; attempts: number; max_attempts: number; payload_json: {stage?: string; needs_plan_review?: boolean} };
 type Workspace = { production_profiles: Catalog; channels: Channel[]; characters: Character[]; projects: Production[]; jobs: Job[]; usage: { finished_minutes: number; reported_cost_usd: number; concurrent_projects: number; cost_note: string }; commercial?: any };
 type Review = ShotPlan & {
+  recut_id?: string;
   uncovered_visual_count: number; estimated_render_credits: number; duration: number; word_count: number;
   ready: boolean; presenter_guard_estimate_usd: number; seedance_estimate_usd?: number; kling_estimate_usd?: number;
   blockers: string[]; warnings: string[]; timing_note: string; cost_note: string;
@@ -66,7 +67,8 @@ const brollEstimate = (review: Review) => (review.kling_estimate_usd ?? 0) + (re
 async function approvePlan(id: string, review: Review) {
   if (!review.ready || !review.plan_id) throw new Error("Review a ready production plan before approving.");
   await request(`/studio/productions/${encodeURIComponent(id)}/generate`, { method: "POST", body: JSON.stringify({
-    approved: true, reviewed_plan_id: review.plan_id, reviewed_visual_count: review.uncovered_visual_count,
+    approved: true, reviewed_plan_id: review.plan_id, reviewed_recut_id: review.recut_id,
+    reviewed_visual_count: review.uncovered_visual_count,
     reviewed_presenter_count: presenterCount(review), reviewed_broll_estimate_usd: brollEstimate(review),
   }) });
 }
@@ -532,7 +534,8 @@ export function ChannelStudio() {
         const active = job && ["RUNNING", "QUEUED"].includes(job.state);
         const hasShotPlan = p.production_json.director_version === 3;
         const needsApproval = hasShotPlan && job?.state === "FAILED" && p.state !== "COMPLETED"
-          && /additional paid|B-roll estimate exceeds/i.test(job.error || "");
+          && (job.payload_json.needs_plan_review ||
+            /additional paid|B-roll estimate exceeds|Recorded speech needs a different number of shots|A recorded phrase moved beyond/i.test(job.error || ""));
         return <article className="cs-production" key={p.id}>
           <div className="cs-section-heading">
             <div>

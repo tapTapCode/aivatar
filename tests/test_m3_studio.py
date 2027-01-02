@@ -228,3 +228,104 @@ def test_simultaneous_studio_launch_reuses_first_workspace(studio):
             assert ensure_workspace(db).id == winner
         assert len(db.scalars(select(WorkspaceAccount)).all()) == 1
         assert len(db.scalars(select(WorkspaceMember)).all()) == 1
+
+
+def test_edited_recording_can_be_reapproved_and_rendered_without_buying_speech_twice(studio, tmp_path, monkeypatch):
+    from sqlalchemy.orm import sessionmaker
+    from pipeline.models.entities import Asset, Job
+    from pipeline.providers.mock import MockImageProvider
+    from pipeline.queue import manager
+    from pipeline.studio import production
+
+    client, engine, channel = studio
+    monkeypatch.setattr(manager, "SessionLocal", sessionmaker(bind=engine))
+    monkeypatch.setattr(job_manager, "_submit", lambda job_id: None)
+    monkeypatch.setattr(settings, "aivatar_render_credits_per_minute", 0)
+    monkeypatch.setattr(settings, "ai33_api_key", "offline")
+    monkeypatch.setattr(settings, "ai33_api_base_url", "https://test.invalid")
+    monkeypatch.setattr(production, "generate_visual_assets", lambda *a, **kw: pytest.fail("unexpected B-roll"))
+    host = client.post("/avatars", json={"channel_id": channel["id"], "name": "Reader",
+                       "voice_id": "test-voice", "voice_consent_status": "confirmed"}).json()
+    still = MockImageProvider().generate("chart", tmp_path, width=1280, height=720).path
+    body = draft(channel, mode="production", avatar_id=host["id"], layout="voiceover_only",
+                 script="Open the chart and compare orders from last month with this month.",
+                 asset_paths=[str(still), str(still)], captions=False, resolution="720p", transition_style="cut")
+    original = client.post("/studio/plan", json=body).json()
+    assert original["duration"] == 6 and len(original["scenes"]) == 1
+    body.update(edit_plan_id=original["plan_id"], shot_edits=[{"ordinal": 1, "camera": "Overhead camera"}])
+    saved = client.post("/studio/productions", json=body).json()
+    pid = saved["project"]["id"]
+    url = f"/studio/productions/{pid}"
+    master = tmp_path / "master_voice.wav"
+    calls = []
+
+    def record(db, project, provider, **kwargs):
+        calls.append(provider)
+        assert len(calls) == 1
+        run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=6.1", str(master)])
+        db.add(Asset(project_id=pid, kind="master_audio", provider=provider, path=str(master), duration=6.1))
+        project.expected_duration = 6.1
+        db.commit()
+
+    monkeypatch.setattr(production, "generate_master_voice", record)
+    approval = {"approved": True, "reviewed_plan_id": original["plan_id"], "reviewed_visual_count": 0,
+                "reviewed_presenter_count": 0, "reviewed_broll_estimate_usd": 0}
+    first = client.post(url + "/generate", json=approval).json()["job_id"]
+    job_manager._run_dispatched(first)
+    with Session(engine) as db:
+        job = db.get(Job, first)
+        assert job.state == "FAILED" and job.payload_json["needs_plan_review"], job.error
+        assert not db.get(Project, pid).scenes
+
+    reviewed = client.get(url + "/review")
+    assert reviewed.status_code == 200
+    revised = reviewed.json()
+    assert revised["ready"] and len(revised["scenes"]) == 2
+    assert revised["omitted_edit_ordinals"] == [1] and any("original shot" in w for w in revised["warnings"])
+    assert all(s["camera"] != "Overhead camera" for s in revised["scenes"])
+    assert client.post(url + "/generate", json=approval).status_code == 409
+    approval["reviewed_plan_id"] = revised["plan_id"]
+    assert client.post(url + "/generate", json=approval).status_code == 409
+    approval["reviewed_recut_id"] = revised["recut_id"]
+    incomplete = {k: v for k, v in approval.items() if k != "reviewed_broll_estimate_usd"}
+    assert client.post(url + "/generate", json=incomplete).status_code == 409
+    second = client.post(url + "/generate", json=approval).json()["job_id"]
+    # A timing change between approval and dispatch must stop even with the same shot count.
+    with Session(engine) as db:
+        production.latest_asset(db, pid, "master_audio").duration = 6.2
+        db.commit()
+    job_manager._run_dispatched(second)
+    with Session(engine) as db:
+        job = db.get(Job, second)
+        assert job.state == "FAILED" and job.payload_json["needs_plan_review"], job.error
+        assert not db.get(Project, pid).scenes
+        production.latest_asset(db, pid, "master_audio").duration = 6.1
+        db.commit()
+    third = client.post(url + "/generate", json=approval).json()["job_id"]
+    job_manager._run_dispatched(third)
+    with Session(engine) as db:
+        job = db.get(Job, third)
+        assert job.state == "COMPLETED", job.error
+        project = db.get(Project, pid)
+        assert len(project.scenes) == 2
+        assert project.production_json["shot_edits"][0]["camera"] == "Overhead camera"
+    assert calls == ["ai33"]
+    assert client.get(url + "/files/plan").json()["plan_id"] == revised["plan_id"]
+
+
+def test_recut_retains_only_edits_matching_the_same_words_and_role():
+    from pipeline.studio.planning import recut_recording
+
+    text = " ".join(["word"] * 24)
+    opt = ProductionOptions(**draft({"id": "test"}, script=text, layout="voiceover_only"))
+    review = build_plan(opt, 12)
+    opt = ProductionOptions(**{**opt.model_dump(), "review_duration": 12, "edit_plan_id": review["plan_id"],
+                               "shot_edits": [{"ordinal": 1, "camera": "Keep the overview"},
+                                              {"ordinal": 2, "camera": "Do not move this edit"}]})
+    # The first twelve words stay together. The remaining twelve split into two shots.
+    boundaries = [i * 5 / 12 for i in range(12)] + [5 + i * 10 / 12 for i in range(13)]
+    words = [{"word": "word", "start": a, "end": b} for a, b in zip(boundaries, boundaries[1:])]
+    plan = recut_recording(opt, 15, words)
+    assert plan["omitted_edit_ordinals"] == [2]
+    assert plan["scenes"][0]["camera"] == "Keep the overview"
+    assert all(s["camera"] != "Do not move this edit" for s in plan["scenes"])

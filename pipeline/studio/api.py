@@ -184,6 +184,7 @@ class Approval(BaseModel):
     reviewed_presenter_count: int | None = Field(default=None, ge=0)
     reviewed_broll_estimate_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     reviewed_plan_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    reviewed_recut_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 def _review_saved(db: Session, project: Project, options: ProductionOptions) -> dict:
@@ -200,12 +201,23 @@ def _review_saved(db: Session, project: Project, options: ProductionOptions) -> 
     if not Path(master.path).is_file() or not master.duration:
         raise HTTPException(409, "Saved narration is unavailable. Review a new draft before generating speech.")
     try:
-        plan = recorded_plan(options, master.duration, Path(master.path).parent)
+        plan = recorded_plan(options, master)
         if project.scenes and plan.get("plan_id"):
             check_saved_shots(project.scenes, plan)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
-    return preflight(options, db, measured_plan=plan)
+    review = preflight(options, db, measured_plan=plan)
+    if plan.get("recut_id"):
+        omitted = plan["omitted_edit_ordinals"]
+        if omitted:
+            numbers = ", ".join(map(str, omitted))
+            review["warnings"].append(
+                f"The new cuts leave out edits from original shot numbers {numbers}. "
+                "The original draft retains those edits. Check the revised direction before approving."
+            )
+        else:
+            review["warnings"].append("The cuts changed. All edits still match their original narration.")
+    return review
 
 
 @router.get("/productions/{project_id}/review")
@@ -234,6 +246,12 @@ def generate(project_id: str, approval: Approval, db: Session = Depends(get_db))
         review = _review_saved(db, p, options)
         if review["blockers"]:
             raise HTTPException(409, "; ".join(review["blockers"]))
+        recut_id = review.get("recut_id")
+        if approval.reviewed_recut_id != recut_id or (recut_id and None in (
+            approval.reviewed_plan_id, approval.reviewed_visual_count, approval.reviewed_presenter_count,
+            approval.reviewed_broll_estimate_usd,
+        )):
+            raise HTTPException(409, "Review and approve the revised shots and costs for the saved recording.")
         if approval.reviewed_plan_id and approval.reviewed_plan_id != review.get("plan_id"):
             raise HTTPException(409, "The reviewed shot plan changed. Review the new plan before generating.")
         try:
@@ -245,6 +263,8 @@ def generate(project_id: str, approval: Approval, db: Session = Depends(get_db))
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         limits = {"approved_visual_count": review["uncovered_visual_count"]}
+        if recut_id:
+            limits["approved_recut_id"] = recut_id
         if approval.reviewed_broll_estimate_usd is not None:
             limits["approved_broll_estimate_usd"] = review["kling_estimate_usd"] + review["seedance_estimate_usd"]
         if review["presenter_count"]:

@@ -28,7 +28,7 @@ Keep the script, beat links, shot order, types, times and plan ID intact. Only d
 
 ## Timing and approval
 
-The review estimates shot counts and costs. Studio checks the plan again against the recording before requesting presenter or supporting visuals. If additional paid shots or a higher video estimate require approval, open **Productions → Review updated plan** and check the new totals. **Approve updated plan** reuses the saved recording. A change that makes the edited cuts infeasible requires a new review. Project budgets and provider estimates are local safeguards. Actual provider charges can vary.
+The review estimates shot counts and costs. Studio checks the plan again against the recording before requesting presenter or supporting visuals. If additional paid shots or a higher video estimate require approval, open **Productions → Review updated plan** and check the new totals. **Approve updated plan** reuses the saved recording. If the recording needs different cuts, Studio rebuilds them from the saved audio. Edits follow matching words and host roles. Studio lists original shot numbers for any edits left out, which stay in the draft. Expand each revised shot to check its direction before approving. The original approval cannot start the revised render. Project budgets and provider estimates are local safeguards. Actual provider charges can vary.
 
 Previously saved jobs without a director version and clients requesting 7–15 second takes keep their original planning behavior. Choose a 3–6 second target in a new Studio draft to use the shot editor.
 

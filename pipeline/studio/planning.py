@@ -232,6 +232,31 @@ def build_plan(options: ProductionOptions, duration: float | None = None, *,
     }
 
 
+def recut_recording(options: ProductionOptions, duration: float, words: list[dict] | None) -> dict:
+    """Rebuild infeasible cuts without moving a manual edit to unrelated speech."""
+    # Validate the original edit anchors first. Never repair a stale draft by guessing.
+    original = build_plan(options, options.review_duration)
+    fresh = options.model_copy(update={"shot_edits": [], "edit_plan_id": None, "review_duration": None})
+    plan = build_plan(fresh, duration, word_times=words)
+
+    def anchor(shot):
+        return shot["start_word"], shot["end_word"], shot["type"], shot["role"], tuple(shot["beat_ids"])
+
+    destinations = {anchor(s): s["ordinal"] for s in plan["scenes"] if s["narration"]}
+    kept, omitted = [], []
+    for edit in options.shot_edits:
+        ordinal = destinations.get(anchor(original["scenes"][edit.ordinal - 1]))
+        if ordinal is None:
+            omitted.append(edit.ordinal)
+        else:
+            kept.append(edit.model_copy(update={"ordinal": ordinal}))
+    if kept:
+        revised = fresh.model_copy(update={"edit_plan_id": plan["plan_id"], "shot_edits": kept})
+        plan = build_plan(revised, duration, word_times=words)
+    plan["omitted_edit_ordinals"] = omitted
+    return plan
+
+
 def export_plan(options: ProductionOptions, plan: dict, scenes=None) -> dict:
     """Exclude storage paths, provider identities and credentials from editable exports."""
     refs = {key: {field: value[field] for field in ("id", "name", "revision")}

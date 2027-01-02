@@ -8,7 +8,8 @@ from pipeline.core.enums import JobState
 from pipeline.core.services import generate_master_voice
 from pipeline.models.entities import Asset, Channel, Job, Scene, RenderHistory, CostEntry, now
 from pipeline.assets.broll import BROLL_PROVIDERS
-from pipeline.studio.planning import ProductionOptions, build_plan, export_plan
+from pipeline.director.editorial import PlanChanged
+from pipeline.studio.planning import ProductionOptions, build_plan, export_plan, recut_recording
 from pipeline.studio.shot_budget import require_shot_budget
 from pipeline.studio.render_billing import render_credits, settle_render
 from pipeline.studio.profiles import project_avatar
@@ -101,13 +102,23 @@ def _source_summary(sources: list[dict]) -> dict:
     return {"state": "unknown", "sources": sources}
 
 
-def recorded_plan(options: ProductionOptions, duration: float, audio_dir: Path) -> dict:
+def recorded_plan(options: ProductionOptions, master: Asset) -> dict:
     # Provider timing is more useful than estimated word spacing. A heuristic
     # track has no extra evidence and should preserve the review boundaries.
-    timestamps = audio_dir / "timestamps.json"
+    timestamps = Path(master.path).parent / "timestamps.json"
     track = json.loads(timestamps.read_text(encoding="utf-8")) if timestamps.is_file() else {}
     words = track.get("words") if track.get("source", "").endswith("_provider") else None
-    return build_plan(options, duration, word_times=words, rendering=True)
+    try:
+        return build_plan(options, master.duration, word_times=words, rendering=True)
+    except PlanChanged:
+        if not options.shot_edits or not options.review_duration:
+            raise
+        plan = recut_recording(options, master.duration, words)
+        # plan_id deliberately ignores small timing changes for JSON editing.
+        # Approval of a replacement cut must also pin this recording and its exact shots.
+        payload = json.dumps([master.id, master.checksum, plan], sort_keys=True, ensure_ascii=False)
+        plan["recut_id"] = sha256(payload.encode()).hexdigest()
+        return plan
 
 
 def check_saved_shots(scenes, plan: dict) -> None:
@@ -142,6 +153,10 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
     provider = "mock_voice" if demo else ("imported_audio" if options.narration_path else
                     avatar.voice_provider if avatar else (channel.settings_json or {}).get("voice_provider", "ai33"))
     master = latest_asset(db, project.id, "master_audio")
+    limits = (job.payload_json or {}) if job is not None else {}
+    approved_recut = limits.get("approved_recut_id")
+    if approved_recut and (not master or not Path(master.path).is_file()):
+        raise ValueError("The approved recording is unavailable. Restore it before continuing.")
     if master and master.provider != provider:
         raise ValueError("Saved narration does not match the approved provider. Save a new draft.")
     if not master or not Path(master.path).is_file():
@@ -152,7 +167,9 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
         master = latest_asset(db, project.id, "master_audio")
     duration = master.duration
     progress("Planning scenes", .16)
-    plan = recorded_plan(options, duration, dirs["audio"])
+    plan = recorded_plan(options, master)
+    if plan.get("recut_id") != approved_recut:
+        raise PlanChanged("Recorded narration changed the edited shots. Review the updated plan before continuing.")
     if project.scenes and plan.get("plan_id"):
         check_saved_shots(project.scenes, plan)
     if not project.scenes:
@@ -171,7 +188,6 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
         db.commit(); db.refresh(project)
     # Check the actual saved scene types, including manually corrected scenes,
     # before either a presenter or a supporting visual can trigger a provider call.
-    limits = (job.payload_json or {}) if job is not None else {}
     actual = [{"type": s.type, "start": s.start, "end": s.end} for s in project.scenes]
     require_shot_budget(options, actual,
                         approved_visual_count=limits.get("approved_visual_count"),
