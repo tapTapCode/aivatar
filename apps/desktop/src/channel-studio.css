@@ -129,3 +129,51 @@
   .cs-tabs-list,
   .base-tabs-list { gap: 12px; }
 }
+
+/* Channel and character profiles */
+.channel-studio .cs-profile h3 {
+  padding-top: 18px;
+  margin: 22px 0 12px;
+  border-top: 1px solid var(--cs-line);
+}
+.cs-presets { min-width: 0; border: 0; padding: 0; margin: 18px 0 22px; }
+.cs-presets legend { font-weight: 650; font-size: 14px; }
+.cs-presets p { margin: 6px 0 12px; }
+.cs-presets > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr)); gap: 8px; }
+.cs-presets button {
+  background: #fff; border: 1px solid var(--cs-line); border-radius: 10px;
+  text-align: left; padding: 10px 12px; font: inherit; color: var(--cs-ink);
+  font-size: 13px; font-weight: 600; cursor: pointer; line-height: 1.4;
+}
+.cs-presets button[aria-pressed="true"] { background: #f2efff; color: #5131bd; border-color: var(--cs-purple); }
+.cs-presets button:hover { border-color: var(--cs-purple); }
+.cs-profile .cs-field-row { align-items: start; }
+.cs-profile .cs-field-row > * { min-width: 0; }
+.cs-layout-picker { margin-block: 20px; }
+.cs-profile-bar, .cs-profile-row, .cs-permission { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+.cs-profile-bar {
+  font-size: 13px; border-radius: 10px; padding: 10px 12px; margin-bottom: 16px;
+  color: #402897; background: #f3f0ff;
+}
+.cs-profile-row > div:first-child, .cs-profile-bar > span, .cs-character > div:last-child { min-width: 0; overflow-wrap: anywhere; }
+.cs-profile-row > div:first-child { flex:1; }
+.cs-profile-row .cs-actions { margin-top: 0; }
+.cs-permission { margin: 8px 0; }
+.channel-studio .cs-permission .cs-check { margin: 0; }
+.cs-permission small { color: var(--cs-muted); font-weight: 600; }
+.cs-references { padding: 0; margin: 12px 0 20px; list-style: none; }
+.cs-references li {
+  display: flex; flex-wrap: wrap; align-items:center; gap:10px;
+  border-bottom: 1px solid var(--cs-line); padding: 10px 0; font-size: 13px;
+}
+.cs-references img, .cs-references li > span {
+  display: grid; place-items: center; width: 48px; height: 48px; object-fit: cover; border-radius: 10px;
+  background: #f3f0ff; color: var(--cs-purple);
+}
+.cs-references li > div { min-width: 70px; flex: 1; }
+.cs-references small { display:block; margin-top:4px; color:var(--cs-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.cs-versions { margin-top: 10px; font-size: 12px; line-height: 1.6; color: var(--cs-muted); }
+.cs-versions summary { color: var(--cs-purple); cursor: pointer; }
+.cs-versions ol { list-style: none; padding: 0; }
+.cs-versions li { border-left: 2px solid #d6ccfa; padding-left: 10px; margin-top: 10px; }
+.cs-versions b { color: var(--cs-ink); }

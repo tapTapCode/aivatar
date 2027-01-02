@@ -4,10 +4,11 @@ import subprocess
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 from pipeline.core.config import settings
+from pipeline.studio.authorization import require_voice
 from pipeline.core.enums import ProjectState
 from pipeline.core.state_machine import require_transition
 from pipeline.director.timeline import plan_timeline, presenter_percentage, PlannedScene
-from pipeline.models.entities import Channel, Avatar, Project, Scene, Asset, CostEntry, RenderHistory
+from pipeline.models.entities import Project, Scene, Asset, CostEntry, RenderHistory
 from pipeline.assets.service import generate_visual_assets
 from pipeline.render.graph import concat_video, project_dirs, render_mock_project
 from pipeline.render.media import delivery_qc
@@ -82,16 +83,18 @@ def run_authorized_presenter_render(db: Session, project: Project, *, force: boo
     if not project.avatar_id:
         raise ValueError("Project has no selected presenter avatar")
     width, height = dimensions(project.aspect_ratio, project.resolution)
-    avatar = db.get(Avatar, project.avatar_id)
+    from pipeline.studio.profiles import project_avatar
+
+    avatar = project_avatar(db, project)
     voice_provider_name = avatar.voice_provider if avatar and avatar.voice_provider in {"ai33", "69labs", "imported_audio", "mock_voice"} else "ai33"
-    voice_id = avatar.voice_id if avatar else None
+    voice_id = require_voice(db, project, voice_provider_name, avatar.voice_id if avatar else None)
     if project.state in {ProjectState.CREATED.value, ProjectState.FAILED.value}:
         try:
             generate_master_voice(db, project, voice_provider_name, voice_id=voice_id)
         except Exception as exc:
             # Keep the avatar test independent from an unavailable optional TTS key.
             # macOS speech is local and does not consume provider credits.
-            if not shutil.which("say"):
+            if (project.production_json or {}).get("profile_snapshot") or not shutil.which("say"):
                 raise exc
             project.state = ProjectState.CREATED.value
             db.commit()
@@ -157,7 +160,7 @@ def run_authorized_presenter_render(db: Session, project: Project, *, force: boo
     presenter_results = generate_presenter_scenes(
         db,
         project,
-        provider_name=settings.aivatar_presenter_provider,
+        provider_name=avatar.presenter_provider if avatar else settings.aivatar_presenter_provider,
         force=force,
         allow_fallback=False,
     )
@@ -202,6 +205,7 @@ def run_authorized_presenter_render(db: Session, project: Project, *, force: boo
 
 
 def generate_master_voice(db: Session, project: Project, provider_name: str, *, voice_id: str | None = None, source_path: str | None = None) -> dict:
+    voice_id = require_voice(db, project, provider_name, voice_id)
     if project.state == ProjectState.FAILED.value:
         transition(db, project, ProjectState.SCRIPT_READY)
     elif project.state == ProjectState.CREATED.value:
@@ -221,7 +225,8 @@ def generate_master_voice(db: Session, project: Project, provider_name: str, *, 
             # Keep local production usable when the optional hosted AI33 credential has
             # expired. This is a real macOS TTS export, not a mock/test pattern, and
             # it never sends the script to another provider or creates provider charges.
-            if provider_name != "ai33" or not shutil.which("say"):
+            if ((project.production_json or {}).get("profile_snapshot")
+                    or provider_name != "ai33" or not shutil.which("say")):
                 raise
             raw = dirs["audio"] / "local_fallback_voice.aiff"
             subprocess.run(["say", "-o", str(raw), project.script], check=True)

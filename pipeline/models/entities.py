@@ -1,7 +1,7 @@
 from __future__ import annotations
 from datetime import datetime, timezone
 from uuid import uuid4
-from sqlalchemy import Boolean, Float, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy import Boolean, CheckConstraint, Float, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pipeline.storage.db import Base
 from pipeline.product import ConsentStatus, Niche, ProductionMode, PROFILE_VERSION
@@ -20,6 +20,8 @@ class Channel(Base):
     production_mode: Mapped[str] = mapped_column(String(40), default=ProductionMode.DOCUMENTARY)
     niche: Mapped[str] = mapped_column(String(40), default=Niche.GENERAL)
     profile_version: Mapped[int] = mapped_column(Integer, default=PROFILE_VERSION)
+    revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    __mapper_args__ = {"version_id_col": revision}
     aspect_ratio: Mapped[str] = mapped_column(String(16), default="16:9")
     resolution: Mapped[str] = mapped_column(String(16), default="1080p")
     settings_json: Mapped[dict] = mapped_column(JSON, default=dict)
@@ -29,6 +31,11 @@ class Channel(Base):
 
 class Avatar(Base):
     __tablename__ = "avatars"
+    revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    __mapper_args__ = {"version_id_col": revision}
+    # Consent changes invalidate saved authorizations independently of style edits.
+    voice_epoch: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    likeness_epoch: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     channel_id: Mapped[str] = mapped_column(ForeignKey("channels.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(160))
@@ -43,6 +50,21 @@ class Avatar(Base):
     settings_json: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(default=now)
     channel: Mapped[Channel] = relationship(back_populates="avatars")
+
+class ProfileRevision(Base):
+    """Previous profile states, indexed separately for channels and characters."""
+
+    __tablename__ = "profile_revisions"
+    __table_args__ = (
+        CheckConstraint("kind IN ('channel', 'character')", name="ck_profile_revision_kind"),
+        CheckConstraint("revision >= 1", name="ck_profile_revision_positive"),
+    )
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    profile_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    data_json: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(default=now)
+
 
 class Project(Base):
     __tablename__ = "projects"

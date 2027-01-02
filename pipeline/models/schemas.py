@@ -1,26 +1,36 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from pipeline.product import ConsentStatus, Niche, ProductionMode
 from pipeline.render.profile import AspectRatio, Resolution
+from pipeline.studio.profile_fields import ReferencePath, Text, validate_channel_settings, validate_character_settings
+
 
 class ChannelCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=160)
-    style_preset: str = "documentary"
+    name: Text = Field(min_length=1, max_length=160)
+    style_preset: Text = Field(default="documentary", min_length=1, max_length=80)
     production_mode: ProductionMode = ProductionMode.DOCUMENTARY
     niche: Niche = Niche.GENERAL
+    aspect_ratio: AspectRatio = "16:9"
+    resolution: Resolution = "1080p"
     settings_json: dict = Field(default_factory=dict)
+
+    _settings = field_validator("settings_json")(validate_channel_settings)
+
 
 class AvatarCreate(BaseModel):
     channel_id: str
-    name: str = Field(min_length=1, max_length=160)
+    name: Text = Field(min_length=1, max_length=160)
     presenter_provider: str = "authorized_higgsfield"
     voice_provider: str = "ai33"
     provider_avatar_id: str | None = None
-    reference_image_path: str | None = None
+    reference_image_path: ReferencePath | None = None
     voice_id: str | None = None
     likeness_consent_status: ConsentStatus = ConsentStatus.PENDING
     voice_consent_status: ConsentStatus = ConsentStatus.PENDING
     rights_json: dict = Field(default_factory=dict)
     settings_json: dict = Field(default_factory=dict)
+
+    _settings = field_validator("settings_json")(validate_character_settings)
+
 
 class ProjectCreate(BaseModel):
     channel_id: str

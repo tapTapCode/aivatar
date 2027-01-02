@@ -62,12 +62,19 @@ def scene_duration(start: float, end: float) -> float:
     return (round(end * DELIVERY_FPS) - round(start * DELIVERY_FPS)) / DELIVERY_FPS
 
 
-def conform_filter(width: int, height: int, source_fps: float = 0.0, fps: int = DELIVERY_FPS) -> str:
-    """High-quality scale/crop, optional motion interpolation, and display SAR."""
-    filters = [
-        f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos",
-        f"crop={width}:{height}",
-    ]
+def conform_filter(width: int, height: int, source_fps: float = 0.0, fps: int = DELIVERY_FPS, *,
+                   contain: bool = False) -> str:
+    """Conform motion and display SAR. Fit evidence without cropping its edges."""
+    if contain:
+        filters = [
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos",
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x0b1220",
+        ]
+    else:
+        filters = [
+            f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos",
+            f"crop={width}:{height}",
+        ]
     # Native 24/25 fps model output receives optical-flow interpolation.  Do not
     # interpolate clips that are already at the delivery frame rate.
     if 0 < source_fps < fps:

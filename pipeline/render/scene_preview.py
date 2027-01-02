@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from pipeline.core.config import settings
+from pipeline.studio.authorization import require_cached_presenter
 from pipeline.models.entities import Asset, Project, Scene
 from pipeline.providers.mock import MockVideoProvider
 from pipeline.render.composite import compose_presenter_scene
@@ -31,6 +32,14 @@ def render_scene_preview(
     visual_path: str | None = None,
     force: bool = False,
 ) -> Path:
+    if scene.project_id != project.id:
+        raise ValueError("The preview scene does not belong to this project.")
+    presenter = None
+    if scene.type in {"PRESENTER", "SPLIT", "PIP"}:
+        presenter = latest_scene_asset(db, scene.id, "presenter_clip")
+        if not presenter or not Path(presenter.path).exists():
+            raise ValueError("Scene has no presenter_clip; generate the presenter first")
+        require_cached_presenter(db, project, presenter)
     dirs = project_dirs(settings.aivatar_workspace, project.id)
     width, height = dimensions(project.aspect_ratio, project.resolution)
     output = dirs["render"] / f"preview_scene_{scene.ordinal:03}_{width}x{height}_{DELIVERY_FPS}fps.mp4"
@@ -52,10 +61,7 @@ def render_scene_preview(
             visual = render_still_with_motion(visual, dirs["cache"] / f"preview_{scene.id}.mp4",
                                               duration, scene.motion, width, height)
 
-    if scene.type in {"PRESENTER", "SPLIT", "PIP"}:
-        presenter = latest_scene_asset(db, scene.id, "presenter_clip")
-        if not presenter or not Path(presenter.path).exists():
-            raise ValueError("Scene has no presenter_clip; generate the presenter first")
+    if presenter:
         if scene.type in {"SPLIT", "PIP"} and visual is None:
             visual = MockVideoProvider().generate(
                 scene.visual_prompt, duration, dirs["cache"] / f"preview_visual_{scene.id}",

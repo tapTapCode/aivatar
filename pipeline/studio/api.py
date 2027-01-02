@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Lock
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from pipeline.core.config import settings
@@ -20,6 +20,10 @@ from pipeline.studio.planning import ProductionOptions, build_plan, broll_estima
 from pipeline.studio.commercial import router as commercial_router, commercial_status, ensure_workspace
 from pipeline.studio.credits import bucket_balances
 from pipeline.studio.render_billing import render_credits
+from pipeline.render.profile import AspectRatio, Resolution
+from pipeline.studio.profile_fields import validate_channel_settings
+from pipeline.studio.profiles import edit_profile, reference_path, resolve_profiles, revisions
+from pipeline.studio.authorization import authorization_errors
 
 router = APIRouter(prefix="/studio", tags=["Channel Studio"])
 _submission_lock = Lock()
@@ -65,6 +69,8 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
     if options.mode == "demo":
         warnings.append("Demo renders use test patterns and a tone, not AI speech or realistic characters. No provider calls.")
     else:
+        if not avatar and (plan["presenter_seconds"] > 0 or not options.narration_path):
+            blockers.append("Choose an authorized character or upload narration for a voiceover-only project.")
         if options.narration_path:
             if not Path(options.narration_path).is_file():
                 blockers.append("The narration file is missing.")
@@ -72,6 +78,8 @@ def preflight(options: ProductionOptions, db: Session) -> dict:
             voice = avatar.voice_provider if avatar else (channel.settings_json or {}).get("voice_provider", "ai33")
             if avatar and avatar.voice_consent_status != ConsentStatus.CONFIRMED:
                 blockers.append("Confirm permission to use this character's voice before generating narration.")
+            if avatar and not (avatar.voice_id or "").strip():
+                blockers.append("Save a voice ID on this character before generating narration.")
             voice_ready = {"ai33": bool(settings.ai33_api_key and settings.ai33_api_base_url),
                            "69labs": bool(settings.sixty_nine_labs_api_key and settings.sixty_nine_labs_api_base_url)}
             if not voice_ready.get(voice):
@@ -148,11 +156,12 @@ def workspace(db: Session = Depends(get_db)):
 
 @router.post("/plan")
 def review(options: ProductionOptions, db: Session = Depends(get_db)):
-    return preflight(options, db)
+    return preflight(resolve_profiles(options, db), db)
 
 
 @router.post("/productions")
 def save_production(options: ProductionOptions, db: Session = Depends(get_db)):
+    options = resolve_profiles(options, db)
     review = preflight(options, db)
     # Drafts may be saved before credentials are configured; no provider requests happen here.
     p = Project(channel_id=options.channel_id, avatar_id=options.avatar_id, name=options.name,
@@ -182,6 +191,9 @@ def generate(project_id: str, approval: Approval, db: Session = Depends(get_db))
             return {"job_id": active.id, "state": active.state, "reused": True}
         if p.state == "COMPLETED":
             raise HTTPException(409, "This production is complete. Save a new draft to create another version.")
+        errors = authorization_errors(db, p)
+        if errors:
+            raise HTTPException(409, "; ".join(errors))
         options = ProductionOptions(**p.production_json)
         review = preflight(options, db)
         if review["blockers"]:
@@ -231,27 +243,56 @@ def download(project_id: str, kind: str, db: Session = Depends(get_db)):
 
 class ProfileUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=160)
+    style_preset: str | None = Field(default=None, min_length=1, max_length=80)
     production_mode: ProductionMode | None = None
     niche: Niche | None = None
+    aspect_ratio: AspectRatio | None = None
+    resolution: Resolution | None = None
+    expected_revision: int | None = Field(default=None, ge=1)
     settings_json: dict = Field(default_factory=dict)
+
+    _settings = field_validator("settings_json")(validate_channel_settings)
+
+
+class CharacterUpdate(AvatarCreate):
+    expected_revision: int | None = Field(default=None, ge=1)
 
 
 @router.patch("/channels/{channel_id}")
 def update_channel(channel_id: str, payload: ProfileUpdate, db: Session = Depends(get_db)):
-    c = db.get(Channel, channel_id)
-    if not c: raise HTTPException(404, "Channel not found")
-    if payload.name is not None:
-        c.name = payload.name.strip()
-        if not c.name: raise HTTPException(422, "Channel name is required")
-    if payload.production_mode is not None:
-        c.production_mode = payload.production_mode
-    if payload.niche is not None:
-        c.niche = payload.niche
-    c.settings_json = {**(c.settings_json or {}), **payload.settings_json}
-    try: db.commit()
-    except Exception as exc:
-        db.rollback(); raise HTTPException(409, "Channel name is already used") from exc
-    return row(c)
+    channel = db.get(Channel, channel_id)
+    if not channel:
+        raise HTTPException(404, "Channel not found")
+    changes = payload.model_dump(exclude_unset=True, exclude_none=True, exclude={"expected_revision"})
+    if "name" in changes:
+        changes["name"] = changes["name"].strip()
+        if not changes["name"]:
+            raise HTTPException(422, "Channel name is required")
+    return edit_profile(db, channel, changes, payload.expected_revision)
+
+
+@router.get("/channels/{channel_id}/revisions")
+def channel_revisions(channel_id: str, db: Session = Depends(get_db)):
+    channel = db.get(Channel, channel_id)
+    if not channel:
+        raise HTTPException(404, "Channel not found")
+    return revisions(db, channel)
+
+
+@router.get("/characters/{character_id}/revisions")
+def character_revisions(character_id: str, db: Session = Depends(get_db)):
+    character = db.get(Avatar, character_id)
+    if not character:
+        raise HTTPException(404, "Character not found")
+    return revisions(db, character)
+
+
+@router.get("/characters/{character_id}/image")
+def character_image(character_id: str, index: int = 0, db: Session = Depends(get_db)):
+    character = db.get(Avatar, character_id)
+    if not character:
+        raise HTTPException(404, "Character not found")
+    return FileResponse(reference_path(character, index), headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/uploads/{kind}")
@@ -291,17 +332,24 @@ async def upload(kind: str, request: Request):
 
 
 @router.put("/characters/{character_id}")
-def update_character(character_id: str, payload: AvatarCreate, db: Session = Depends(get_db)):
+def update_character(character_id: str, payload: CharacterUpdate, db: Session = Depends(get_db)):
     avatar = db.get(Avatar, character_id)
     if not avatar: raise HTTPException(404, "Character not found")
     if avatar.channel_id != payload.channel_id:
         raise HTTPException(422, "A character cannot be moved between channels")
+    changes = payload.model_dump(exclude_unset=True, exclude={"expected_revision", "channel_id"})
+    changes["name"] = changes["name"].strip()
+    if not changes["name"]:
+        raise HTTPException(422, "Character name is required")
+    # Studio snapshots isolate edits, but older running jobs still use the live character.
+    # Revocation must always be possible, including while a provider job is running.
     project_ids = select(Project.id).where(Project.avatar_id == avatar.id)
-    if db.scalars(select(Job).where(Job.project_id.in_(project_ids), Job.state.in_(["QUEUED", "RUNNING"]))).first():
+    busy = db.scalars(select(Job).where(Job.project_id.in_(project_ids), Job.state.in_(["QUEUED", "RUNNING"]))).first()
+    if busy and not any(changes.get(key) == ConsentStatus.REVOKED and getattr(avatar, key) != ConsentStatus.REVOKED
+                        for key in
+                        ("likeness_consent_status", "voice_consent_status")):
         raise HTTPException(409, "Wait until this character's running productions finish before editing it")
-    for key, value in payload.model_dump(exclude_unset=True).items(): setattr(avatar, key, value)
-    db.commit(); db.refresh(avatar)
-    return row(avatar)
+    return edit_profile(db, avatar, changes, payload.expected_revision)
 
 
 class CharacterImage(BaseModel):
@@ -327,15 +375,3 @@ def generate_character_image(payload: CharacterImage):
         raise HTTPException(409, "Character generation failed. Check the configured image provider and server logs.") from exc
     return {"path": str(result.path.resolve()), "provider": result.provider,
             "reported_cost_usd": result.actual_cost_usd}
-
-
-@router.get("/characters/{character_id}/image")
-def character_image(character_id: str, db: Session = Depends(get_db)):
-    avatar = db.get(Avatar, character_id)
-    if not avatar or not avatar.reference_image_path:
-        raise HTTPException(404, "Character has no reference image")
-    path = Path(avatar.reference_image_path)
-    if not path.is_file() or path.suffix.lower() not in {'.png','.jpg','.jpeg','.webp'}:
-        raise HTTPException(404, "Reference image is unavailable")
-    return FileResponse(path)
-

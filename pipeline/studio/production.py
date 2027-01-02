@@ -1,15 +1,18 @@
 """One approved job: voice -> timed scenes -> media -> composition -> QC -> export."""
 import json
+from hashlib import sha256
 import math
 from pathlib import Path
 from sqlalchemy import select, update
 from pipeline.core.config import settings
 from pipeline.core.enums import JobState
 from pipeline.core.services import generate_master_voice
-from pipeline.models.entities import Asset, Avatar, Channel, Job, Scene, RenderHistory, CostEntry, now
+from pipeline.models.entities import Asset, Channel, Job, Scene, RenderHistory, CostEntry, now
 from pipeline.assets.broll import BROLL_PROVIDERS
 from pipeline.studio.planning import ProductionOptions, build_plan, broll_estimate, uncovered_visuals
 from pipeline.studio.render_billing import render_credits, settle_render
+from pipeline.studio.profiles import project_avatar
+from pipeline.studio.authorization import authorization_errors
 from pipeline.assets.service import generate_visual_assets
 from pipeline.presenter.service import generate_presenter_for_scene
 from pipeline.render.composite import compose_presenter_scene
@@ -34,7 +37,7 @@ def _automatic_music(options: ProductionOptions) -> None:
     catalog = settings.aivatar_music_catalog_dir
     tracks = sorted(p for p in catalog.glob("*") if p.suffix.lower() in {".mp3", ".wav", ".m4a"})
     if tracks:
-        options.music_path = str(tracks[abs(hash(options.music_mood)) % len(tracks)])
+        options.music_path = str(tracks[int.from_bytes(sha256(options.music_mood.encode()).digest()[:8], "big") % len(tracks)])
 
 
 def _assemble_timeline(clips: list[Path], timeline: Path, style: str) -> None:
@@ -100,19 +103,24 @@ def _source_summary(sources: list[dict]) -> dict:
 
 def run_production(db, project, progress=lambda stage, fraction: None, *, job: Job | None = None,
                    retry_failed: bool = False):
+    errors = authorization_errors(db, project)
+    if errors:
+        raise ValueError("; ".join(errors))
     options = ProductionOptions(**project.production_json)
     _automatic_music(options)
     demo = options.mode == "demo"
     dirs = project_dirs(settings.aivatar_workspace, project.id)
-    avatar = db.get(Avatar, project.avatar_id) if project.avatar_id else None
+    avatar = project_avatar(db, project)
     channel = db.get(Channel, project.channel_id)
     progress("Preparing narration", .06)
+    provider = "mock_voice" if demo else ("imported_audio" if options.narration_path else
+                    avatar.voice_provider if avatar else (channel.settings_json or {}).get("voice_provider", "ai33"))
     master = latest_asset(db, project.id, "master_audio")
+    if master and master.provider != provider:
+        raise ValueError("Saved narration does not match the approved provider. Save a new draft.")
     if not master or not Path(master.path).is_file():
         project.state = "CREATED"
         db.commit()
-        provider = "mock_voice" if demo else ("imported_audio" if options.narration_path else
-                    avatar.voice_provider if avatar else (channel.settings_json or {}).get("voice_provider", "ai33"))
         generate_master_voice(db, project, provider, voice_id=avatar.voice_id if avatar else None,
                               source_path=options.narration_path if not demo else None)
         master = latest_asset(db, project.id, "master_audio")
@@ -125,13 +133,16 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
                          type=beat["type"], visual_prompt=beat["visual_prompt"], motion=beat["motion"],
                          asset_strategy="presenter_only" if beat["type"] == "PRESENTER" else
                                         (options.broll_provider if options.broll_provider in BROLL_PROVIDERS else "flux_motion"),
-                         layout_json={"narration": beat["narration"]}))
+                         layout_json={**beat.get("layout_json", {}), "narration": beat["narration"]}))
         project.presenter_actual = plan["presenter_seconds"] / duration
         project.state = "PLANNING"
         db.commit(); db.refresh(project)
+    profile_refs = {key: {"id": value["id"], "name": value["name"], "revision": value["revision"]}
+                    for key, value in options.profile_snapshot.items() if value}
     # The exported plan is the actual persisted scene plan, including manual corrections.
     (dirs["base"] / "production-plan.json").write_text(json.dumps({"name": project.name, "duration": duration,
-        "mode": options.mode, "script": project.script,
+        "mode": options.mode, "script": project.script, "profiles": profile_refs, "layout": options.layout,
+        "narration_tone": options.narration_tone, "audience": options.audience,
         "scenes": [{"ordinal": s.ordinal, "start": s.start, "end": s.end, "type": s.type,
                     "visual_prompt": s.visual_prompt, "narration": (s.layout_json or {}).get("narration", "")}
                    for s in project.scenes]}, indent=2), encoding="utf-8")
@@ -217,6 +228,9 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
     delivery = delivery_qc(pending, width, height, duration)
     actual_duration = delivery["duration"]
     progress("Finalizing delivery", .99)
+    errors = authorization_errors(db, project)
+    if errors:
+        raise ValueError("; ".join(errors))
     try:
         if job is not None:
             finished = now()
@@ -237,6 +251,7 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
         db.add(RenderHistory(project_id=project.id, output_path=str(final.resolve()), duration=actual_duration,
             width=width, height=height, fps=DELIVERY_FPS, qc_json={"mode": options.mode, "audio": True,
             "source_quality": _source_summary(sources), "delivery": delivery,
+            "profiles": profile_refs, "layout": options.layout,
             "captions": options.captions, "music": bool(options.music_path), "render_credits": credits,
             "timestamp_source": "provider timestamps when available, otherwise heuristic"}))
         db.flush()
