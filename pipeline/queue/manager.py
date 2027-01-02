@@ -138,7 +138,10 @@ class JobManager:
     def enqueue_studio_render(self, project_id: str, *, approved_visual_count: int | None = None,
                               approved_presenter_count: int | None = None,
                               approved_broll_estimate_usd: float | None = None,
-                              approved_recut_id: str | None = None) -> str:
+                              approved_recut_id: str | None = None,
+                              approved_library_id: str | None = None,
+                              approved_library_plan_id: str | None = None,
+                              approved_library_matches: list[dict] | None = None) -> str:
         """Pin approved limits before a worker can start, including zero-host jobs."""
         if approved_visual_count is not None and approved_presenter_count is None:
             approved_presenter_count = 0
@@ -146,6 +149,10 @@ class JobManager:
             "retry_failed": True, "approved_visual_count": approved_visual_count,
             "approved_presenter_count": approved_presenter_count,
         }
+        if approved_library_id:
+            payload.update(approved_library_id=approved_library_id,
+                           approved_library_plan_id=approved_library_plan_id,
+                           approved_library_matches=approved_library_matches)
         if approved_recut_id:
             payload["approved_recut_id"] = approved_recut_id
         if approved_broll_estimate_usd is not None:

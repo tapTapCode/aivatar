@@ -7,7 +7,7 @@ from pipeline.models import entities  # noqa: F401
 from pipeline.storage.db import Base, engine
 from pipeline.storage.product_schema import product_columns, profile_revision_columns
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 def _add_column(conn, table: str, existing: set[str], name: str, ddl: str) -> None:

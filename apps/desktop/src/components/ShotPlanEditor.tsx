@@ -1,4 +1,6 @@
 import { memo, useEffect, useRef, useState } from "react";
+import { MatchPreview, MatchRights, ShotAssetPicker, type LibraryMatch, type ShotLibrary } from "./ShotLibrary";
+import type { LibraryItem } from "./AssetLibrary";
 
 const schema = "aivatar.shot-plan.v1";
 const labels = {
@@ -18,7 +20,10 @@ type Shot = Record<Field, string> & {
   ordinal: number; start: number; end: number; duration: number; narration: string; type: string;
   beat_ids: number[]; beat_kind: string; role: string; category: string; visual_prompt: string;
 };
-export type ShotPlan = { plan_id: string; beats: Beat[]; scenes: Shot[] };
+export type ShotPlan = {
+  plan_id: string; beats: Beat[]; scenes: Shot[];
+  library_id?: string | null; library_matches?: LibraryMatch[];
+};
 export type ShotEdit = { ordinal: number } & Partial<Record<Field, string>>;
 
 function validate(field: Field, value: unknown, ordinal: number) {
@@ -84,7 +89,7 @@ function matches(item: unknown, fixed: Record<string, unknown>, required: string
 // Server downloads also carry display metadata and, after render, measured timestamps.
 // Validate the original narration and cut boundaries. Only direction fields become overrides.
 const planMetadata = ["duration", "name", "mode", "script", "profiles", "layout", "aspect_ratio",
-  "scene_seconds", "narration_tone", "audience"];
+  "scene_seconds", "narration_tone", "audience", "library_id", "library_matches", "fallback_collection"];
 const beatMetadata = ["start_word", "end_word", "shot_ordinals", "roles"];
 const shotMetadata = ["start_word", "end_word", "aspect_ratio", "layout_json", "edited_fields", "visual_prompt"];
 
@@ -136,8 +141,9 @@ function time(seconds: number) {
   return `${Math.floor(tenths / 600)}:${((tenths % 600) / 10).toFixed(1).padStart(4, "0")}`;
 }
 
-const ShotRow = memo(function ShotRow({ shot, edit, open, select }: {
+const ShotRow = memo(function ShotRow({ shot, edit, open, select, match, choice, replacement, pending }: {
   shot: Shot; edit?: ShotEdit; open?: boolean; select?: (ordinal: number | null) => void;
+  match?: LibraryMatch; choice?: string; replacement?: LibraryItem; pending?: boolean;
 }) {
   const changed = edit && fields.some(key => edit[key] != null && edit[key] !== shot[key]);
   const content = <>
@@ -151,6 +157,7 @@ const ShotRow = memo(function ShotRow({ shot, edit, open, select }: {
         <span className="cs-shot-narration">{shot.narration}</span>
         <span className="cs-shot-meta">Beat {shot.beat_ids.join(", ")} · {pretty(shot.beat_kind)} · {pretty(shot.role)}</span>
         <span className="cs-shot-meta">{edit?.camera ?? shot.camera} · Prefers {pretty(edit?.source_preference ?? shot.source_preference)}</span>
+        {match && <MatchPreview match={match} pending={pending} choice={choice} replacement={replacement} />}
       </span>
   </>;
   return <li>
@@ -160,6 +167,7 @@ const ShotRow = memo(function ShotRow({ shot, edit, open, select }: {
       <span className="cs-shot-toggle">{open ? "Close" : "Edit"}</span>
     </button> : <>
       <div className="cs-shot-row">{content}</div>
+      {match && <MatchRights item={match} />}
       <details className="cs-shot-context">
         <summary>Review direction for shot {shot.ordinal}</summary>
         {fields.map(key => <p key={key}><strong>{labels[key]}</strong> · {pretty(shot[key])}</p>)}
@@ -169,18 +177,21 @@ const ShotRow = memo(function ShotRow({ shot, edit, open, select }: {
 });
 
 export function ReviewedShots({ plan }: { plan: ShotPlan }) {
+  const matches = new Map(plan.library_matches?.map(match => [match.ordinal, match]));
   return <ol className="cs-shot-list" aria-label="Updated shots">
-    {plan.scenes.map(shot => <ShotRow key={shot.ordinal} shot={shot} />)}
+    {plan.scenes.map(shot => <ShotRow key={shot.ordinal} shot={shot} match={matches.get(shot.ordinal)} />)}
   </ol>;
 }
 
 type EditorProps = {
   plan: ShotPlan; edits: ShotEdit[]; submitted: ShotEdit[]; busy: boolean; pending: boolean;
+  library?: ShotLibrary;
+  demo: boolean;
   change: (edits: ShotEdit[]) => void;
   work: (action: () => Promise<void>) => Promise<void>;
 };
 
-export function ShotPlanEditor({ plan, edits, submitted, busy, pending, change, work }: EditorProps) {
+export function ShotPlanEditor({ plan, edits, submitted, busy, pending, change, work, library, demo }: EditorProps) {
   const [selected, select] = useState<number | null>(null);
   const [feedback, setFeedback] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
@@ -188,6 +199,9 @@ export function ShotPlanEditor({ plan, edits, submitted, busy, pending, change, 
   const byShot = editMap(edits);
   const shot = plan.scenes.find(item => item.ordinal === selected);
   const edit = shot && byShot.get(shot.ordinal);
+  const matches = new Map(library && plan.library_matches?.map(match => [match.ordinal, match]));
+  const items = new Map(library?.items.map(item => [item.id, item]));
+  const selectedMatch = shot && matches.get(shot.ordinal);
   const problem = shotEditError(edits);
 
   function update(shot: Shot, key: Field, value: string) {
@@ -230,11 +244,15 @@ export function ShotPlanEditor({ plan, edits, submitted, busy, pending, change, 
           if (file) void work(() => importFile(file));
         }} />
     </div>
-    <p className="cs-muted">Select a shot to edit its direction. Import a matching JSON file to replace your edits. Narration, timing and shot types stay fixed.</p>
+    <p className="cs-muted">Select a shot to edit its direction{library && " or replace its B-roll"}. Import a matching JSON file to replace direction edits. Narration, timing and shot types stay fixed.</p>
     {feedback && <p className="cs-shot-feedback" role="status">{feedback}</p>}
     <ol className="cs-shot-list" aria-label="Planned shots">
-      {plan.scenes.map(scene => <ShotRow key={scene.ordinal} shot={scene} edit={byShot.get(scene.ordinal)}
-        open={selected === scene.ordinal} select={select} />)}
+      {plan.scenes.map(scene => {
+        const choice = library?.choices[scene.ordinal];
+        return <ShotRow key={scene.ordinal} shot={scene} edit={byShot.get(scene.ordinal)}
+          open={selected === scene.ordinal} select={select} match={matches.get(scene.ordinal)}
+          pending={pending} choice={choice} replacement={choice ? items.get(choice) : undefined} />;
+      })}
     </ol>
     {shot && <section className="cs-shot-inspector" aria-label={`Edit shot ${shot.ordinal}`}>
       <div className="cs-shot-actions">
@@ -248,6 +266,7 @@ export function ShotPlanEditor({ plan, edits, submitted, busy, pending, change, 
           <p key={beat.id}><b>{beat.id} · {pretty(beat.kind)}</b> {beat.text}</p>)}
       </details>
       {shot.type === "PRESENTER" && <p className="cs-muted">The host fills this shot. It uses no B-roll.</p>}
+      {library && selectedMatch && <ShotAssetPicker library={library} match={selectedMatch} pending={pending} />}
       <div className="cs-shot-fields">
         {fields.map(key => {
           const value = edit?.[key] ?? shot[key];
@@ -264,11 +283,14 @@ export function ShotPlanEditor({ plan, edits, submitted, busy, pending, change, 
           </label>;
         })}
       </div>
-      {!pending && shot.type !== "PRESENTER" && shot.visual_prompt && <details className="cs-shot-context">
+      {!library && !pending && shot.type !== "PRESENTER" && shot.visual_prompt && <details className="cs-shot-context">
         <summary>Reviewed B-roll prompt</summary><p>{shot.visual_prompt}</p>
       </details>}
     </section>}
     {problem && <p role="alert" className="cs-job-error">{problem}</p>}
-    <p className="cs-muted">Source preferences are suggestions only. Uploads cover B-roll in order. The selected generation provider determines the estimate for remaining shots.</p>
+    <p className="cs-muted">{library
+      ? "Review changes to refresh automatic matches. Manual selections stay with their shots until you reset them or change the cuts."
+      : demo ? "Demo uploads cover B-roll in order. Other shots use test patterns."
+      : "Source preferences are suggestions only. The selected generation provider determines the B-roll estimate."}</p>
   </fieldset>;
 }

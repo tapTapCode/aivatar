@@ -89,7 +89,8 @@ def _constant_cadence(path: Path, stream: dict, fps: int) -> bool:
 
 
 def normalize_video(source: Path, output: Path, width: int, height: int, duration: float,
-                    *, fps: int = DELIVERY_FPS, preset: str = DELIVERY_PRESET) -> Path:
+                    *, fps: int = DELIVERY_FPS, preset: str = DELIVERY_PRESET,
+                    contain: bool = False) -> Path:
     """Produce a silent clip on the scene frame grid. Rewrap compatible streams losslessly."""
     if not isfinite(duration) or duration <= 0 or source.resolve() == output.resolve():
         raise ValueError("Normalization needs a positive duration and a separate output file")
@@ -110,7 +111,7 @@ def normalize_video(source: Path, output: Path, width: int, height: int, duratio
     if copy:
         command += ["-c:v", "copy"]
     else:
-        filters = _filter(source, info, width, height, fps, duration=duration) + ",tpad=stop_mode=clone:stop=-1"
+        filters = _filter(source, info, width, height, fps, duration=duration, contain=contain) + ",tpad=stop_mode=clone:stop=-1"
         command += ["-vf", filters, "-frames:v", str(frames), "-r", str(fps),
                     "-c:v", DELIVERY_ENCODER, "-crf", str(DELIVERY_CRF), "-preset", preset,
                     "-pix_fmt", DELIVERY_PIXEL_FORMAT]

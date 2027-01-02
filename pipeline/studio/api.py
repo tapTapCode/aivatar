@@ -26,10 +26,14 @@ from pipeline.render.profile import AspectRatio, Resolution
 from pipeline.studio.profile_fields import validate_channel_settings
 from pipeline.studio.profiles import edit_profile, reference_path, resolve_profiles, revisions
 from pipeline.studio.authorization import authorization_errors
+from pipeline.studio.library import router as library_router
+from pipeline.studio.library_media import probe_upload
+from pipeline.studio.library_flow import review_visuals, pinned_matches
 
 router = APIRouter(prefix="/studio", tags=["Channel Studio"])
 _submission_lock = Lock()
 router.include_router(commercial_router)
+router.include_router(library_router)
 
 
 def row(item):
@@ -59,6 +63,7 @@ def preflight(options: ProductionOptions, db: Session, *, measured_plan: dict | 
         raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    library = review_visuals(db, options, plan, blockers, warnings)
     uncovered = uncovered_visuals(options, plan["scenes"])
     try:
         video_estimate = broll_estimate(options, plan["scenes"])
@@ -73,7 +78,10 @@ def preflight(options: ProductionOptions, db: Session, *, measured_plan: dict | 
         if not Path(asset_path).is_file():
             blockers.append(f"The supporting asset is missing: {Path(asset_path).name}")
     if options.mode == "demo":
-        warnings.append("Demo renders use test patterns and a tone, not AI speech or realistic characters. No provider calls.")
+        if options.use_library:
+            warnings.append("Demo uses approved library visuals, a test tone and simulated hosts. No provider calls.")
+        else:
+            warnings.append("Demo renders use test patterns and a tone, not AI speech or realistic characters. No provider calls.")
     else:
         if not avatar and (plan["presenter_seconds"] > 0 or not options.narration_path):
             blockers.append("Choose an authorized character or upload narration for a voiceover-only project.")
@@ -132,13 +140,16 @@ def preflight(options: ProductionOptions, db: Session, *, measured_plan: dict | 
         workspace = ensure_workspace(db)
         if bucket_balances(db, workspace.id)["total"] < float(credit_estimate):
             blockers.append(f"Estimated delivery needs {credit_estimate.normalize():f} credits. Add credits before generating.")
-    return {**plan, "blockers": blockers, "warnings": warnings, "ready": not blockers,
+    return {**plan, **library, "blockers": blockers, "warnings": warnings, "ready": not blockers,
             "estimated_render_credits": float(credit_estimate),
             "uncovered_visual_count": len(uncovered), "presenter_count": presenter_count(plan["scenes"]),
             "presenter_guard_estimate_usd": presenter_estimate,
             "seedance_estimate_usd": video_estimate if options.broll_provider == "seedance_2_6" else 0.0,
             "kling_estimate_usd": video_estimate if options.broll_provider == "kling_v3_4k" else 0.0,
-            "total_cost_usd": None, "cost_note": "Voice and visual costs are not quoted. Actual usage appears when providers report it."}
+            "total_cost_usd": None,
+            "cost_note": ("Library B-roll uses your approved originals. No visual generation charges."
+                          if options.use_library else
+                          "Voice and visual costs are not quoted. Actual usage appears when providers report it.")}
 
 
 @router.get("/workspace")
@@ -184,6 +195,7 @@ class Approval(BaseModel):
     reviewed_presenter_count: int | None = Field(default=None, ge=0)
     reviewed_broll_estimate_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     reviewed_plan_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    reviewed_library_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     reviewed_recut_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
@@ -269,6 +281,11 @@ def generate(project_id: str, approval: Approval, db: Session = Depends(get_db))
             limits["approved_broll_estimate_usd"] = review["kling_estimate_usd"] + review["seedance_estimate_usd"]
         if review["presenter_count"]:
             limits["approved_presenter_count"] = review["presenter_count"]
+        if options.use_library:
+            if not review["library_id"] or approval.reviewed_library_id != review["library_id"]:
+                raise HTTPException(409, "Review the current library selections before generating.")
+            limits.update(approved_library_id=review["library_id"], approved_library_plan_id=review["plan_id"],
+                          approved_library_matches=pinned_matches(review["library_matches"]))
         job_id = job_manager.enqueue_studio_render(p.id, **limits)
         return {"job_id": job_id, "state": "QUEUED", "reused": False}
 
@@ -303,6 +320,9 @@ def download(project_id: str, kind: str, db: Session = Depends(get_db)):
             plan = build_plan(options, options.review_duration or project.expected_duration)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
+        if options.use_library:
+            plan.update(review_visuals(db, options, plan, [], []))
+            plan["library_matches"] = pinned_matches(plan["library_matches"])
         return JSONResponse(export_plan(options, plan), headers={
             "Content-Disposition": f'attachment; filename="aivatar-{project_id[:8]}-shot-plan.json"'
         })
@@ -376,6 +396,8 @@ async def upload(kind: str, request: Request):
     suffix = Path(request.headers.get("X-Filename", "")).suffix.lower()
     if suffix not in extensions[kind]: raise HTTPException(422, "Unsupported media extension")
     directory = settings.aivatar_workspace / "uploads"
+    if kind == "asset":
+        directory /= "asset"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (str(uuid4()) + suffix)
     size = 0
@@ -385,7 +407,7 @@ async def upload(kind: str, request: Request):
                 size += len(chunk)
                 if size > 100 * 1024 * 1024: raise HTTPException(413, "Media must be smaller than 100 MB")
                 handle.write(chunk)
-        info = ffprobe(path)
+        info = probe_upload(path) if kind in {"image", "asset"} else ffprobe(path)
         # ffprobe exposes still images as video streams, including PNG/JPEG uploads.
         expected = "audio" if kind in {"music", "narration"} else "video"
         streams = [s for s in info.get("streams", []) if s.get("codec_type") == expected
