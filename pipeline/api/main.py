@@ -23,6 +23,7 @@ from pipeline.production.storage import cleanup_project_intermediates, prune_ass
 from pipeline.activation.readiness import activation_status
 from pipeline.reference.profiles import get_reference_profile, list_reference_profiles
 from pipeline.product import profile_catalog
+from pipeline.studio.authorization import require_presenter
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -181,6 +182,8 @@ def project(project_id: str, db: Session=Depends(get_db)):
 def generate_voice(project_id: str, payload: VoiceGenerateRequest, db: Session=Depends(get_db)):
     p=db.get(Project,project_id)
     if not p: raise HTTPException(404,"Project not found")
+    if p.production_json:
+        raise HTTPException(409, "Generate narration through Studio using the saved production settings.")
     try:
         return generate_master_voice(db,p,payload.provider,voice_id=payload.voice_id,source_path=payload.source_path)
     except (ValueError, FileNotFoundError) as exc:
@@ -247,12 +250,20 @@ def update_scene(scene_id: str, payload: SceneUpdate, x_aivatar_operator: str | 
     db.commit(); db.refresh(s); return obj(s)
 
 
+def _check_presenter_permissions(db: Session, project: Project, provider: str | None):
+    try:
+        require_presenter(db, project, provider_name=provider)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @app.post("/projects/{project_id}/presenters")
 def generate_presenters(project_id: str, payload: PresenterBatchRequest, db: Session=Depends(get_db)):
     project=db.get(Project,project_id)
     if not project: raise HTTPException(404,"Project not found")
     if not project.avatar_id and (payload.provider or "") not in {"mock_presenter"}:
         raise HTTPException(409,"Project has no selected avatar")
+    _check_presenter_permissions(db, project, payload.provider)
     return {
         "job_id": job_manager.enqueue_presenter_batch(
             project_id, provider=payload.provider, force=payload.force, allow_fallback=payload.allow_fallback
@@ -268,6 +279,7 @@ def generate_scene_presenter(scene_id: str, payload: PresenterGenerateRequest, d
     if not project: raise HTTPException(404,"Project not found")
     if scene.type not in {"PRESENTER","SPLIT","PIP"}:
         raise HTTPException(409,"Scene does not contain a presenter")
+    _check_presenter_permissions(db, project, "manual_presenter_import" if payload.manual_clip_path else payload.provider)
     return {
         "job_id": job_manager.enqueue_presenter_scene(
             project.id, scene.id, provider=payload.provider, force=payload.force,
@@ -295,8 +307,10 @@ def render_mock(project_id: str, db: Session=Depends(get_db)):
 
 @app.post("/projects/{project_id}/render-presenter")
 def render_presenter(project_id: str, force: bool = False, db: Session=Depends(get_db)):
-    if not db.get(Project, project_id):
+    project = db.get(Project, project_id)
+    if not project:
         raise HTTPException(404, "Project not found")
+    _check_presenter_permissions(db, project, None)
     return {"job_id": job_manager.enqueue_presenter_render(project_id, force=force), "state": "QUEUED", "force": force}
 
 @app.get("/jobs")

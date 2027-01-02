@@ -4,7 +4,7 @@
 
 I built Aivatar to turn a narrated script into an edited video. A scene can show a presenter, a supporting visual, or both. The challenge was keeping the presenter in sync with the narration when a single scene needed another take.
 
-[Download a 21-second presenter sample (MP4, 13 MB)](apps/desktop/public/interview/higgsfield-presenter-sample.mp4?raw=true) · [Read the restart tests](tests/test_phase5_recovery.py) · [Explore the React app](apps/desktop/src)
+[Create a series in Channel Studio](docs/CHARACTER_CHANNEL_STUDIO.md) · [Download a 21-second presenter sample (MP4, 13 MB)](apps/desktop/public/interview/higgsfield-presenter-sample.mp4?raw=true) · [Read the restart tests](tests/test_phase5_recovery.py) · [Explore the React app](apps/desktop/src)
 
 The sample is a Higgsfield presenter clip generated from a reference image and scene audio. To see how the rest of the pipeline works, you can render a short video locally with mock assets. No provider account is needed for the tests below.
 

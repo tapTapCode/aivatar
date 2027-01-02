@@ -24,19 +24,20 @@ def _is_still(info: dict) -> bool:
     return format_name.startswith("image2") or format_name.endswith("_pipe")
 
 
-def _filter(info: dict, width: int, height: int, fps: int) -> str:
+def _filter(info: dict, width: int, height: int, fps: int, *, contain: bool = False) -> str:
     stream = video_stream(info)
     source_fps = 0 if _is_still(info) else fps_from_stream(stream)
     filters = ["setpts=PTS-STARTPTS"]
     if stream.get("sample_aspect_ratio") not in (None, "N/A", "0:1", "1:1"):
         filters.append("scale=trunc(iw*sar/2)*2:ih:flags=lanczos,setsar=1")
-    filters.append(conform_filter(width, height, source_fps, fps))
+    filters.append(conform_filter(width, height, source_fps, fps, contain=contain))
     filters.append(f"settb=1/{DELIVERY_TIMESCALE}")
     return ",".join(filters)
 
 
-def source_filter(source: Path, width: int, height: int, fps: int = DELIVERY_FPS) -> str:
-    return _filter(ffprobe(source), width, height, fps)
+def source_filter(source: Path, width: int, height: int, fps: int = DELIVERY_FPS, *,
+                  contain: bool = False) -> str:
+    return _filter(ffprobe(source), width, height, fps, contain=contain)
 
 
 def _matches(stream: dict, width: int, height: int, fps: int) -> bool:

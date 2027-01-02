@@ -3,6 +3,7 @@
 The local account is intentionally single-user. Stripe and external auth are opt-in through
 environment variables; no payment or invitation is sent by merely opening Channel Studio.
 """
+import json
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -18,6 +19,7 @@ from pipeline.core.config import settings
 from pipeline.models.entities import Asset, Project, WorkspaceAccount, WorkspaceMember, WorkspaceSubscription
 from pipeline.storage.db import get_db
 from pipeline.providers.registry import voice_provider
+from pipeline.studio.authorization import require_preview_voice
 from pipeline.studio.credits import bucket_balances, consume_credits, grant_credits
 from pipeline.studio.stripe_billing import checkout_enabled, checkout_metadata, checkout_offer, fulfill_event, verified_event
 
@@ -193,34 +195,57 @@ def update_asset_rights(asset_id: str, payload: AssetRights, db: Session = Depen
 
 
 class PreviewRequest(BaseModel):
+    avatar_id: str = Field(min_length=1, max_length=36)
+    channel_id: str | None = None
     text: str = Field(min_length=2, max_length=1200)
-    provider: str = "ai33"
+    provider: Literal["ai33", "69labs"] = "ai33"
     voice_id: str | None = None
 
 
 @router.post("/voice-preview")
-def voice_preview(payload: PreviewRequest):
+def voice_preview(payload: PreviewRequest, db: Session = Depends(get_db)):
     """Render a short preview through the configured voice provider; never falls back silently."""
-    if payload.provider == "mock_voice":
-        raise HTTPException(422, "Choose a configured voice provider for a commercial preview")
+    from pipeline.studio.profiles import epoch
+
+    try:
+        avatar = require_preview_voice(db, payload.avatar_id, payload.channel_id, payload.provider, payload.voice_id)
+    except ValueError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    grant = {"avatar_id": avatar.id, "channel_id": avatar.channel_id, "voice_epoch": epoch(avatar, "voice"),
+             "provider": avatar.voice_provider, "voice_id": avatar.voice_id}
     output_dir = settings.aivatar_workspace / "previews" / str(uuid4())
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
         result = voice_provider(payload.provider).generate(payload.text, min(12.0, max(1.0, len(payload.text.split()) / 2.2)),
-                                                           output_dir, voice_id=payload.voice_id)
+                                                           output_dir, voice_id=avatar.voice_id)
     except (ValueError, RuntimeError, OSError) as exc:
         raise HTTPException(409, "Voice preview failed. Check the configured provider and voice ID.") from exc
+    (output_dir / "authorization.json").write_text(
+        json.dumps({**grant, "filename": result.path.name}), encoding="utf-8")
     return {"preview_url": f"/studio/commercial/previews/{output_dir.name}/{result.path.name}",
             "provider": result.provider, "duration": result.duration, "reported_cost_usd": result.actual_cost_usd}
 
 
 @router.get("/previews/{preview_id}/{filename}")
-def preview_file(preview_id: str, filename: str):
-    path = (settings.aivatar_workspace / "previews" / preview_id / filename).resolve()
+def preview_file(preview_id: str, filename: str, db: Session = Depends(get_db)):
+    from pipeline.studio.profiles import epoch
+
     base = (settings.aivatar_workspace / "previews").resolve()
-    if base not in path.parents or not path.is_file():
+    path = (base / preview_id / filename).resolve()
+    if path.parent.parent != base or not path.is_file() or path.suffix.lower() not in {".wav", ".mp3"}:
         raise HTTPException(404, "Preview not found")
-    return FileResponse(path, media_type="audio/wav" if path.suffix == ".wav" else "audio/mpeg")
+    try:
+        grant = json.loads((path.parent / "authorization.json").read_text(encoding="utf-8"))
+        if grant["filename"] != path.name:
+            raise HTTPException(404, "Preview not found")
+        avatar = require_preview_voice(db, grant["avatar_id"], grant["channel_id"],
+                                       grant["provider"], grant["voice_id"])
+        if epoch(avatar, "voice") != grant["voice_epoch"]:
+            raise HTTPException(403, "Voice permission has changed. Generate a new preview.")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(403, "Voice preview is no longer authorized.") from exc
+    return FileResponse(path, media_type="audio/wav" if path.suffix == ".wav" else "audio/mpeg",
+                        headers={"Cache-Control": "private, no-store"})
 
 
 class DirectionRequest(BaseModel):

@@ -48,6 +48,8 @@ def compose_split(
     fps: int = DELIVERY_FPS,
     presenter_side: str = "left",
     presenter_ratio: float = 0.40,
+    evidence: bool = False,
+    stacked: bool = False,
     margin: int = 22,
     border: int = 3,
     corner_radius: int = 22,
@@ -56,24 +58,32 @@ def compose_split(
     if presenter_ratio not in {0.35, 0.40, 0.50}:
         raise ValueError("presenter_ratio must be one of 0.35, 0.40, 0.50")
     presenter_side = "right" if presenter_side == "right" else "left"
-    pw = int(round(width * presenter_ratio))
-    vw = width - pw
+    # Stack in portrait so the host and an entire chart can both use the full width.
+    if stacked:
+        pw, ph = width, 2 * round(height * presenter_ratio / 2)
+        vw, vh = width, height - ph
+        px, py = margin, margin
+        vx, vy = 0, ph
+    else:
+        pw, ph = 2 * round(width * presenter_ratio / 2), height
+        vw, vh = width - pw, height
+        px = margin if presenter_side == "left" else width - pw + margin
+        py = margin
+        vx, vy = (pw if presenter_side == "left" else 0), 0
     inner_pw = max(64, pw - 2 * margin)
-    inner_ph = max(64, height - 2 * margin)
-    px = margin if presenter_side == "left" else width - pw + margin
-    vx = pw if presenter_side == "left" else 0
+    inner_ph = max(64, ph - 2 * margin)
     border_x = px - border
-    border_y = margin - border
+    border_y = py - border
     border_w = inner_pw + 2 * border
     border_h = inner_ph + 2 * border
 
     filter_complex = (
-        f"[1:v]{source_filter(visual, vw, height, fps)}[vis];"
+        f"[1:v]{source_filter(visual, vw, vh, fps, contain=evidence)}[vis];"
         f"[0:v]{source_filter(presenter, inner_pw, inner_ph, fps)},{_rounded_alpha(corner_radius)}[pres];"
         f"color=c=0x0b1220:s={width}x{height}:r={fps}:d={duration}[bg];"
-        f"[bg][vis]overlay=x={vx}:y=0[tmp1];"
+        f"[bg][vis]overlay=x={vx}:y={vy}:repeatlast=1[tmp1];"
         f"[tmp1]drawbox=x={border_x}:y={border_y}:w={border_w}:h={border_h}:color=white@0.65:t=fill[tmp2];"
-        f"[tmp2][pres]overlay=x={px}:y={margin}:format=auto[out]"
+        f"[tmp2][pres]overlay=x={px}:y={py}:repeatlast=1:format=auto[out]"
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     run([
@@ -119,7 +129,7 @@ def compose_pip(
         f"[0:v]{source_filter(presenter, pip_w, pip_h, fps)},{_rounded_alpha(corner_radius)}[pres];"
         f"[vis]drawbox=x={x-shadow}:y={y-shadow}:w={pip_w+shadow*2}:h={pip_h+shadow*2}:color=black@0.35:t=fill[tmp0];"
         f"[tmp0]drawbox=x={x-border}:y={y-border}:w={pip_w+border*2}:h={pip_h+border*2}:color=white@0.75:t=fill[tmp1];"
-        f"[tmp1][pres]overlay=x={x}:y={y}:format=auto[out]"
+        f"[tmp1][pres]overlay=x={x}:y={y}:repeatlast=1:format=auto[out]"
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     run([
@@ -159,6 +169,8 @@ def compose_presenter_scene(
             fps=fps,
             presenter_side=str(layout.get("presenter_side", "left")),
             presenter_ratio=float(layout.get("presenter_ratio", 0.40)),
+            evidence=layout.get("evidence") is True,
+            stacked=layout.get("stacked") is True,
             margin=int(layout.get("margin", 22)),
             border=int(layout.get("border", 3)),
             corner_radius=int(layout.get("corner_radius", 22)),
