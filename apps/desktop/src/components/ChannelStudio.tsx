@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { request } from "../lib/api";
+import { ApiError, request } from "../lib/api";
 import { deliveryAspects, deliveryTiers } from "../lib/delivery";
 import { BaseAccordion, BaseButton, BaseCheckbox, BaseSelect, BaseSlider, BaseTabs } from "./BaseControls";
 import { StudioAssetRights } from "./StudioAssetRights";
+import { AssetLibrary } from "./AssetLibrary";
+import { LibrarySettings, useShotLibrary } from "./ShotLibrary";
 import { ReviewedShots, ShotPlanEditor, shotEditError, sparseEdits, type ShotEdit, type ShotPlan } from "./ShotPlanEditor";
 
 import {
@@ -19,10 +21,15 @@ type Review = ShotPlan & {
   ready: boolean; presenter_guard_estimate_usd: number; seedance_estimate_usd?: number; kling_estimate_usd?: number;
   blockers: string[]; warnings: string[]; timing_note: string; cost_note: string;
 };
-type Reviewed = { body: string; structure: string; plan: Review; submitted: ShotEdit[]; draftId?: string };
+type Reviewed = {
+  body: string; structure: string; plan: Review; submitted: ShotEdit[];
+  catalogStamp: string | null; draftId?: string;
+};
 const initialOptions = {
   ...channelDefaults(), name: "", script: "", avatar_id: "", scene_seconds: 5, broll_provider: "default",
   edit_plan_id: null as string | null, shot_edits: [] as ShotEdit[],
+  use_library: true, library_plan_id: null as string | null,
+  library_choices: {} as Record<string, string>, fallback_collection: null as string | null,
   budget_usd: 50, background_color: "#f4d2dc", music_path: "", narration_path: "",
   transition_style: "crossfade", scene_direction_mode: "assisted",
   ugc_preset: "standard", asset_paths: [] as string[], mode: "production",
@@ -31,7 +38,8 @@ const initialOptions = {
 // Changing these inputs can move an ordinal onto different words or a different host layout.
 function shotStructure(options: typeof initialOptions) {
   return JSON.stringify([options.script.trim(), options.scene_seconds, options.words_per_minute,
-    options.layout, options.presenter_target, options.aspect_ratio, options.narration_path]);
+    options.layout, options.presenter_target, options.aspect_ratio, options.narration_path,
+    options.narration_path && options.mode]);
 }
 
 function SavedProfile({project}: {project: Production}) {
@@ -64,10 +72,26 @@ type ProductionDetail = { renders: { qc_json: RenderQuality }[] };
 const presenterCount = (review: Review) => review.scenes.filter(scene => scene.type !== "FULL_VISUAL").length;
 const brollEstimate = (review: Review) => (review.kling_estimate_usd ?? 0) + (review.seedance_estimate_usd ?? 0);
 
-async function approvePlan(id: string, review: Review) {
-  if (!review.ready || !review.plan_id) throw new Error("Review a ready production plan before approving.");
+function readyForApproval(review: Review, library: boolean) {
+  if (!review.ready || !review.plan_id) return false;
+  if (!library) return true;
+  const matched = new Set(review.library_matches?.filter(match => match.asset_id).map(match => match.ordinal));
+  return !!review.library_id && review.scenes.every(scene => scene.type === "PRESENTER" || matched.has(scene.ordinal));
+}
+
+function sameReview(before: Review, after: Review) {
+  return before.plan_id === after.plan_id && before.recut_id === after.recut_id
+    && before.library_id === after.library_id && before.uncovered_visual_count === after.uncovered_visual_count
+    && presenterCount(before) === presenterCount(after) && brollEstimate(before) === brollEstimate(after)
+    && before.presenter_guard_estimate_usd === after.presenter_guard_estimate_usd
+    && before.estimated_render_credits === after.estimated_render_credits;
+}
+
+async function approvePlan(id: string, review: Review, library: boolean) {
+  if (!readyForApproval(review, library)) throw new Error("Review a ready production plan before approving.");
   await request(`/studio/productions/${encodeURIComponent(id)}/generate`, { method: "POST", body: JSON.stringify({
     approved: true, reviewed_plan_id: review.plan_id, reviewed_recut_id: review.recut_id,
+    reviewed_library_id: review.library_id ?? undefined,
     reviewed_visual_count: review.uncovered_visual_count,
     reviewed_presenter_count: presenterCount(review), reviewed_broll_estimate_usd: brollEstimate(review),
   }) });
@@ -81,11 +105,13 @@ function PlanningEstimate({ review }: { review: Review }) {
 }
 
 function ReviewSummary({ review }: { review: Review }) {
+  const matches = review.library_matches ?? [];
   return <>
     <div className="cs-stat-row">
       <div><b>{seconds(review.duration)}</b><small>runtime</small></div>
       <div><b>{presenterCount(review)}</b><small>host shots</small></div>
-      <div><b>{review.uncovered_visual_count}</b><small>B-roll shots without uploads</small></div>
+      {matches.length ? <div><b>{matches.filter(match => match.asset_id).length}/{matches.length}</b><small>B-roll shots matched</small></div>
+        : <div><b>{review.uncovered_visual_count}</b><small>B-roll shots without uploads</small></div>}
       <PlanningEstimate review={review} />
     </div>
     <p className="cs-muted">{review.cost_note}</p>
@@ -95,15 +121,20 @@ function ReviewSummary({ review }: { review: Review }) {
       <ul>{review.blockers.map(s => <li key={s}>{s}</li>)}</ul>
     </div>}
     {review.warnings.map(s => <p className="cs-muted" key={s}>{s}</p>)}
+    {!!matches.length && <p className="cs-muted">Check the subject, source and usage restrictions for each match before approving.</p>}
   </>;
 }
 
-function UpdatedPlan({ projectId, busy, work, queued }: {
-  projectId: string; busy: boolean;
+function SavedPlan({ project, updated, busy, work, queued }: {
+  project: Production; updated: boolean; busy: boolean;
   work: (action: () => Promise<void>) => Promise<void>; queued: () => Promise<void>;
 }) {
   const [plan, setPlan] = useState<Review | null>(null);
   const [approved, setApproved] = useState(false);
+  const { id: projectId, production_json: settings } = project;
+  const library = !!settings.use_library;
+  const label = updated ? "updated plan" : "saved draft";
+  const ready = !!plan && readyForApproval(plan, library);
   function toggle() {
     setApproved(false);
     if (plan) setPlan(null);
@@ -113,21 +144,28 @@ function UpdatedPlan({ projectId, busy, work, queued }: {
     if (!approved || !plan) return;
     setApproved(false);
     setPlan(null);
-    await approvePlan(projectId, plan);
+    await approvePlan(projectId, plan, library);
     await queued();
   }
   return <div className="cs-updated-plan">
     <button className="btn secondary" type="button" aria-expanded={!!plan} disabled={busy} onClick={toggle}>
-      {plan ? "Close updated plan" : "Review updated plan"}
+      {plan ? "Close " : "Review "}{label}
     </button>
-    {plan && <fieldset className="cs-approval" disabled={busy} aria-label="Updated production plan">
-      <p className="cs-muted">The recorded narration changed the plan. Review the revised shots and costs to continue with the same recording.</p>
+    {plan && <fieldset className="cs-approval" disabled={busy} aria-label={updated ? "Updated production plan" : "Saved production plan"}>
+      <p className="cs-muted">{updated
+        ? library ? "Check the current matches, permissions and costs before retrying. Aivatar reuses any recorded narration."
+          : "The recorded narration changed the plan. Review the revised shots and costs to continue with the same recording."
+        : "Check these shots and costs before generating. Choose “Use as new draft” to make changes."}</p>
       <ReviewSummary review={plan} />
       <ReviewedShots plan={plan} />
-      {plan.ready && <>
-        <BaseCheckbox checked={approved} onChange={setApproved}>I approve the updated shot plan and the selected providers’ generation charges.</BaseCheckbox>
+      {library && !ready && <p className="cs-muted">For changed rights or missing media, use this production as a new draft. Review the matches and save a fresh draft.</p>}
+      {ready && <>
+        <BaseCheckbox checked={approved} onChange={setApproved}>
+          {settings.mode === "demo" ? "I approve this shot plan for a demo with no provider calls."
+            : "I approve this shot plan and the selected providers’ generation charges."}
+        </BaseCheckbox>
         <button className="btn primary" type="button" disabled={busy || !approved}
-          onClick={() => void work(submit)}>Approve updated plan</button>
+          onClick={() => void work(submit)}>Approve {label}</button>
       </>}
     </fieldset>}
   </div>;
@@ -161,6 +199,9 @@ export function ChannelStudio() {
   const [channelId, setChannelId] = useState("");
   const [options, setOptions] = useState(initialOptions);
   const [reviewed, setReviewed] = useState<Reviewed | null>(null);
+  const useLibrary = options.use_library && options.layout !== "full_host";
+  const catalog = useShotLibrary(useLibrary && tab === "create" ? channelId : "");
+  const libraryVersion = useRef(0);
   const reviewPanel = useRef<HTMLElement>(null);
   const [editingCharacter, setEditingCharacter] = useState<Character | null>(null);
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
@@ -175,6 +216,16 @@ export function ChannelStudio() {
   const [selected, setSelected] = useState<Production | null>(null);
   const [rightsProjectId, setRightsProjectId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ProductionDetail | null>(null);
+  // Also catch edits from another window when returning to the production.
+  const staleLibrary = useLibrary && catalog.stamp !== null && reviewed?.catalogStamp != null
+    && catalog.stamp !== reviewed.catalogStamp;
+  useEffect(() => {
+    if (!staleLibrary) return;
+    libraryVersion.current++;
+    setReviewed(null);
+    setApproved(false);
+    setNotice("Library availability or permissions changed. Review production to refresh the matches.");
+  }, [staleLibrary]);
   const refresh = useCallback(async () => {
     const next = await request<Workspace>("/studio/workspace");
     setData(next);
@@ -213,14 +264,28 @@ export function ChannelStudio() {
   function resetReview() {
     setReviewed(null); setApproved(false); setVoicePreviewUrl("");
   }
+  function libraryChanged() {
+    libraryVersion.current++;
+    catalog.refresh();
+    if (!useLibrary) return;
+    resetReview();
+    setNotice("Library updated. Review production again to check the latest matches and permissions.");
+  }
   function updateOptions(values: Partial<typeof initialOptions>) {
     const structuralChange = shotStructure(options) !== shotStructure({...options, ...values});
-    setOptions(old => ({...old, ...values, ...(structuralChange ? { edit_plan_id: null, shot_edits: [] } : {})}));
+    const sourceChange = values.use_library != null && options.use_library !== values.use_library;
+    setOptions(old => ({...old, ...values,
+      ...(structuralChange && { edit_plan_id: null, shot_edits: [] }),
+      ...((structuralChange || sourceChange) && { library_plan_id: null, library_choices: {} }),
+      ...(sourceChange && { fallback_collection: null, asset_paths: [] }),
+    }));
     setApproved(false);
     setVoicePreviewUrl("");
-    if (structuralChange) {
+    if (structuralChange || sourceChange) {
       setReviewed(null);
-      if (options.shot_edits.length) setNotice("The script, timing or layout changed. Review a fresh plan before editing shots.");
+      if (structuralChange && (options.shot_edits.length || options.library_plan_id)) {
+        setNotice("The script, timing or layout changed. Review a fresh plan before editing shots or selecting assets.");
+      }
     }
   }
   function change(key: keyof typeof initialOptions, value: string | number | boolean | string[]) {
@@ -235,23 +300,31 @@ export function ChannelStudio() {
     resetReview();
     setOptions(old => ({
       ...initialOptions, ...channelDefaults(profile), name:old.name, script:old.script,
-      mode:old.mode, avatar_id:id === channelId ? old.avatar_id : "",
+      mode:old.mode, use_library:old.mode === "production", avatar_id:id === channelId ? old.avatar_id : "",
     }));
   }
   function reuseProject(p: Production) {
     const saved = Object.fromEntries(Object.entries(p.production_json)
       .filter(([key]) => Object.hasOwn(initialOptions, key)));
     const pace = [3, 4, 5, 6].includes(saved.scene_seconds) ? saved.scene_seconds : initialOptions.scene_seconds;
-    const edits = saved.edit_plan_id && saved.script === p.script && pace === saved.scene_seconds
-      ? sparseEdits(saved.shot_edits ?? []) : [];
+    const sameCuts = saved.script === p.script && pace === saved.scene_seconds;
+    const edits = sameCuts && saved.edit_plan_id ? sparseEdits(saved.shot_edits ?? []) : [];
+    const oldUploads = saved.mode !== "demo" && !!saved.asset_paths?.length;
+    const library = oldUploads || !!saved.use_library;
+    const choices = library && sameCuts && saved.library_plan_id ? saved.library_choices ?? {} : {};
     setOptions({...initialOptions, ...saved, avatar_id:saved.avatar_id || "", scene_seconds:pace,
       edit_plan_id:edits.length ? saved.edit_plan_id : null, shot_edits:edits,
-      music_path:saved.music_path || "", narration_path:saved.narration_path || "", asset_paths:saved.asset_paths || []});
+      use_library:library, library_choices:choices, library_plan_id:Object.keys(choices).length ? saved.library_plan_id : null,
+      fallback_collection:library ? saved.fallback_collection || null : null,
+      music_path:saved.music_path || "", narration_path:saved.narration_path || "",
+      asset_paths:saved.mode === "demo" && !library ? saved.asset_paths ?? [] : []});
     resetReview();
     setTab("create");
     const detail = edits.length ? " Saved shot edits are included."
       : pace !== saved.scene_seconds ? " The new copy uses a 5-second target." : "";
-    setNotice("Editing a new copy with the current profiles. The original production is unchanged." + detail);
+    const media = oldUploads ? " Add the original supporting media to the asset library and approve it before use."
+      : library ? " Review library matches and permissions again." : "";
+    setNotice("Editing a new copy with the current profiles. The original production is unchanged." + detail + media);
   }
   async function upload(file: File | undefined, kind: string, assign: (path: string) => void) {
     if (!file) return;
@@ -261,7 +334,7 @@ export function ChannelStudio() {
     });
   }
   async function uploadUgcAssets(files: FileList | null) {
-    if (!files?.length) return;
+    if (!files?.length || useLibrary || options.mode !== "demo") return;
     for (const file of Array.from(files)) {
       await upload(file, "asset", path => {
         setOptions(old => ({ ...old, asset_paths: [...old.asset_paths, path] }));
@@ -271,36 +344,54 @@ export function ChannelStudio() {
   }
   async function reviewProduction() {
     setApproved(false);
-    const plan = await request<Review>("/studio/plan", { method: "POST", body: productionBody });
-    const draftId = review?.plan_id === plan.plan_id ? editable?.draftId : undefined;
-    setReviewed({ body: productionBody, structure, plan, submitted: options.shot_edits, draftId });
+    const version = libraryVersion.current;
+    const plan = await request<Review>("/studio/plan", { method: "POST", body: productionBody }).catch(error => {
+      resetReview();
+      throw error;
+    });
+    if (useLibrary && version !== libraryVersion.current) return;
+    const draftId = review && sameReview(review, plan) ? editable?.draftId : undefined;
+    setReviewed({ body: productionBody, structure, plan, submitted: options.shot_edits, draftId, catalogStamp: catalog.stamp });
     window.requestAnimationFrame(() => reviewPanel.current?.scrollIntoView({block:"start"}));
   }
   async function saveDraft() {
+    const version = libraryVersion.current;
+    setApproved(false);
     const saved = await request<{project: Production; review: Review}>("/studio/productions", {
       method: "POST", body: productionBody,
     });
-    setReviewed({ body: productionBody, structure, plan: saved.review, submitted: options.shot_edits, draftId: saved.project.id });
-    setApproved(false);
+    if (!useLibrary || version === libraryVersion.current) {
+      setReviewed({ body: productionBody, structure, plan: saved.review, submitted: options.shot_edits,
+        draftId: saved.project.id, catalogStamp: catalog.stamp });
+    }
     await refresh();
+    if (useLibrary && version !== libraryVersion.current) throw new Error("Draft saved. The library changed, so review the draft again.");
     return saved;
   }
   async function generate() {
-    if (!approved || !review?.ready || !review.plan_id) return;
+    if (!approved || !review || !canApprove) return;
     setApproved(false);
     let id = reviewed?.draftId;
     if (!id) {
       const saved = await saveDraft();
-      if (!saved.review.ready || saved.review.plan_id !== review.plan_id) {
-        setNotice("The plan changed while saving. Review the updated draft before generating.");
+      if (!readyForApproval(saved.review, useLibrary) || !sameReview(review, saved.review)) {
+        setNotice("The plan or library matches changed while saving. Review the updated draft before generating.");
         return;
       }
       id = saved.project.id;
     }
-    await approvePlan(id, review);
+    try {
+      await approvePlan(id, review, useLibrary);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        resetReview();
+        setNotice("Review the latest plan and permissions before generating. Your saved draft is in Productions.");
+      }
+      throw error;
+    }
+    resetReview();
     await refresh();
     setTab("productions");
-    resetReview();
     setNotice("Production queued. Progress is saved automatically.");
   }
   async function savedChannel(saved: Channel) {
@@ -321,21 +412,34 @@ export function ChannelStudio() {
   const host = characters.find(c => c.id === options.avatar_id);
   const production = {...options, channel_id:channelId, avatar_id:options.avatar_id || null,
     expected_channel_revision:channel?.revision, expected_character_revision:host?.revision,
+    use_library:useLibrary, library_choices:useLibrary ? options.library_choices : {},
+    library_plan_id:useLibrary ? options.library_plan_id : null, fallback_collection:useLibrary ? options.fallback_collection : null,
+    broll_provider:useLibrary || options.mode === "demo" ? "default" : options.broll_provider,
+    asset_paths:!useLibrary && options.mode === "demo" && options.layout !== "full_host" ? options.asset_paths : [],
     music_path:options.music_path || null, narration_path:options.narration_path || null};
   const productionBody = JSON.stringify(production);
   // Keep edits visible while settings change, but bind approval and saved drafts to the exact reviewed body.
   const structure = shotStructure(options);
   const editable = reviewed?.structure === structure ? reviewed : null;
   const review = editable?.body === productionBody ? editable.plan : null;
+  const canApprove = !!review && readyForApproval(review, useLibrary) && !staleLibrary && !(useLibrary && catalog.loading);
   const canReview = !busy && !!options.script.trim() && !!options.name.trim() && !shotEditError(options.shot_edits);
   const needsReview = !!editable && !review;
   // Direction alone cannot change spend. Keep the estimate and editor in place while typing.
-  const showEstimate = editable && (review || editable.body === JSON.stringify({...production,
+  const showEstimate = editable && (review || !useLibrary && editable.body === JSON.stringify({...production,
     shot_edits: editable.submitted, edit_plan_id: editable.submitted.length ? editable.plan.plan_id : null}));
   function changeShots(edits: ShotEdit[]) {
     if (!editable) return;
     setOptions(old => ({...old, shot_edits: edits, edit_plan_id: edits.length ? editable.plan.plan_id : null}));
     setApproved(false);
+    setNotice("");
+  }
+  function chooseAsset(ordinal: number, assetId: string) {
+    if (!editable || !useLibrary) return;
+    const choices = {...options.library_choices};
+    if (assetId) choices[ordinal] = assetId;
+    else delete choices[ordinal];
+    updateOptions({library_choices: choices, library_plan_id: Object.keys(choices).length ? editable.plan.plan_id : null});
     setNotice("");
   }
   function clearShots() {
@@ -366,7 +470,7 @@ export function ChannelStudio() {
   return <div className="channel-studio">
     <header className="cs-hero"><div><span className="cs-eyebrow">AIVATAR / CHANNEL STUDIO</span><h1>Your character. Every story.</h1><p>Build a recurring host, drop in a script, and produce a complete video.</p></div><span className="cs-local">Local workspace</span></header>
     <div className="cs-toolbar"><div className="cs-toolbar-select"><BaseSelect label="Channel" ariaLabel="Active channel" value={channelId} onChange={id => {if (!busy) chooseChannel(id);}} options={[{value:"",label:"Choose a channel"}, ...(data?.channels.map(c => ({value:c.id,label:c.name})) || [])]} /></div><BaseButton type="button" className="btn secondary" disabled={busy} onClick={() => {setEditingChannel(null); setTab("channels");}}>+ New channel</BaseButton><div className="cs-usage"><b>{data?.usage.finished_minutes ?? 0} min</b><span>finished · {data?.usage.concurrent_projects ?? "—"} concurrent jobs</span></div></div>
-    <BaseTabs value={tab} onChange={setTab} items={[["create","Create video"],["characters",<>Characters<small>{characters.length}</small></>],["productions","Productions"],["channels","Channels"]].map(([value,label]) => ({value: String(value), label}))} />
+    <BaseTabs value={tab} onChange={value => { if (!busy) setTab(value); }} items={[["create","Create video"],["characters",<>Characters<small>{characters.length}</small></>],["library","Asset library"],["productions","Productions"],["channels","Channels"]].map(([value,label]) => ({value: String(value), label}))} />
     {error && <div className="cs-alert error" role="alert">{error}<button aria-label="Dismiss error" onClick={() => setError("")}>×</button></div>}
     {notice && <div className="cs-alert" role="status">{notice}</div>}
     {!data && !error && <p role="status">Connecting to your studio…</p>}
@@ -388,6 +492,7 @@ export function ChannelStudio() {
           </span>
         </article>)}
         <div className="cs-commercial"><h3>Commercial controls</h3><div className="cs-commercial-stats"><b>{data?.commercial?.credits ?? 0} credits</b><span>{data?.commercial?.credit_buckets?.monthly ?? 0} monthly</span><span>{data?.commercial?.credit_buckets?.pack ?? 0} prepaid</span><span>{data?.commercial?.subscription?.plan || "free"} plan</span><span>{data?.commercial?.members?.length || 0} member{data?.commercial?.members?.length === 1 ? "" : "s"}</span></div><p className="cs-muted">Voice previews, automatic music, transitions and scene direction are active. Stripe checkout requires server-side prices, credit allotments, and a webhook signing secret.</p></div></section></div>}
+    {tab === "library" && channelId && <AssetLibrary channelId={channelId} onChange={libraryChanged} />}
     {tab === "characters" && channelId && <div className="cs-columns">
       <CharacterEditor key={editingCharacter?.id || channelId} current={editingCharacter || undefined}
         channelId={channelId} work={work} busy={busy} saved={savedCharacter} cancel={() => setEditingCharacter(null)} />
@@ -450,6 +555,15 @@ export function ChannelStudio() {
       <p className="cs-muted">Review production to shape individual shots without changing the script.</p>
       <LayoutPicker layout={options.layout} target={options.presenter_target} update={updateOptions} />
       {options.layout !== "full_host" && <>
+      <BaseSelect label="B-roll source" value={useLibrary ? "library" : "other"}
+        onChange={value => updateOptions({ use_library:value === "library" })}
+        options={[
+          {value:"library", label:"Approved library"},
+          {value:"other", label:options.mode === "demo" ? "Demo uploads & test patterns" : "AI generation"},
+        ]} />
+      {useLibrary ? <LibrarySettings catalog={catalog} collection={options.fallback_collection}
+        change={fallback_collection => updateOptions({fallback_collection})} open={() => setTab("library")} />
+        : options.mode === "production" ? <>
       <BaseSelect label="B-roll generation" value={options.broll_provider}
         onChange={value => change("broll_provider", value)}
         options={[
@@ -457,36 +571,50 @@ export function ChannelStudio() {
           { value: "seedance_2_6", label: "Higgsfield · Seedance 2.6 video" },
           { value: "kling_v3_4k", label: "fal.ai · Kling V3 4K video" },
         ]} />
-      {options.broll_provider === "kling_v3_4k" && options.mode === "production" && <p className="cs-muted">
-        Uploaded visuals come first. For each remaining B-roll scene, Aivatar sends the scene prompt to fal.ai
+      {options.broll_provider === "kling_v3_4k" && <p className="cs-muted">
+        For each B-roll scene, Aivatar sends the scene prompt to fal.ai
         and requests native 4K video at $0.42 per second. Clips round up to whole seconds, from 3 to 15 seconds.
         {options.aspect_ratio === "4:5" && " Aivatar center-crops square video to 4:5."}
         {" "}Generation requires FAL_API_KEY on the server.
       </p>}
       {options.broll_provider === "seedance_2_6" && <p className="cs-muted">
-        Uploaded visuals come first. Each remaining B-roll scene uses at least four seconds of paid video in production.
+        Each B-roll scene uses at least four seconds of paid video in production.
         {options.resolution === "1440p" && " Aivatar requests 4K and scales it down to 1440p."}
         {options.aspect_ratio === "4:5" && " Aivatar crops the 3:4 source to 4:5."}
       </p>}
-      <div className="cs-ugc-assets"><label>Supporting images and video clips<input type="file" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,video/quicktime" multiple disabled={busy} onChange={e => void uploadUgcAssets(e.target.files)} /></label><p className="cs-muted">Assets are used in scene order for B-roll, screen recordings, product shots, and phone footage. Aivatar normalizes them to the selected format and duration.</p>{options.asset_paths.length > 0 && <ul>{options.asset_paths.map((path, index) => <li key={path}>Asset {index + 1}: {path.split("/").pop()} <button type="button" className="cs-link" onClick={() => change("asset_paths", options.asset_paths.filter(item => item !== path))}>Remove</button></li>)}</ul>}</div>
+      </> : <div className="cs-ugc-assets">
+        <label>Supporting images and video clips<input type="file" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,video/quicktime" multiple disabled={busy} onChange={e => void uploadUgcAssets(e.target.files)} /></label>
+        <p className="cs-muted">Demo uploads play in shot order. For production, add and approve supporting media in the asset library.</p>
+        {options.asset_paths.length > 0 && <ul>{options.asset_paths.map((path, index) => <li key={path}>
+          Asset {index + 1}: {path.split("/").pop()} <button type="button" className="cs-link" onClick={() => change("asset_paths", options.asset_paths.filter(item => item !== path))}>Remove</button>
+        </li>)}</ul>}
+      </div>}
       </>}
       <BaseAccordion title="Audio, captions and music"><div className="cs-actions"><button type="button" className="btn secondary" disabled={busy || host?.voice_consent_status !== "confirmed" || !host.voice_id?.trim() || !options.script.trim()} onClick={() => void previewVoice()}>Preview selected voice</button>{voicePreviewUrl && <audio controls src={voicePreviewUrl} />}</div><label>Narration audio (optional)<input type="file" accept=".mp3,.wav,.m4a" disabled={busy} onChange={e => void upload(e.target.files?.[0],"narration",path => change("narration_path",path))} /></label>{options.narration_path && <button className="cs-link" onClick={() => change("narration_path","")}>Remove uploaded narration</button>}<div className="cs-field-row"><BaseSelect label="Music mode" value={options.music_strategy} onChange={value => change("music_strategy",value)} options={[{value:"off",label:"Off"},{value:"automatic",label:"Automatic local catalog"},{value:"uploaded",label:"Uploaded track"}]} /><label>Mood<input value={options.music_mood} onChange={e => change("music_mood",e.target.value)} /></label></div><div className="cs-actions"><button type="button" className="btn secondary" disabled={busy} onClick={() => void recommendMusic()}>Choose ambient music</button></div><label>Background music (optional)<input type="file" accept=".mp3,.wav,.m4a" disabled={busy} onChange={e => void upload(e.target.files?.[0],"music",path => change("music_path",path))} /></label>{options.music_path && <button className="cs-link" onClick={() => change("music_path","")}>Remove music</button>}<p className="cs-muted">Automatic selection only uses tracks in the licensed local music catalog. Music is ducked during speech.</p><label>Music level · {Math.round(options.music_volume*100)}%<BaseSlider ariaLabel="Music level" min={0} max={.4} step={.01} value={options.music_volume} onChange={value => change("music_volume",value)} /></label><BaseSelect label="Transitions" value={options.transition_style} onChange={value => change("transition_style",value)} options={[{value:"crossfade",label:"Smooth crossfade"},{value:"fade",label:"Fade"},{value:"wipeleft",label:"Wipe left"},{value:"slideright",label:"Slide right"},{value:"cut",label:"Hard cut"}]} /><BaseCheckbox checked={options.captions} onChange={checked => change("captions",checked)}>Burn captions into video</BaseCheckbox><div className="cs-field-row"><label>Caption size<input type="number" min={14} max={40} value={options.caption_size} onChange={e => change("caption_size",Number(e.target.value))} /></label><label>Split-layout background<input type="color" value={options.background_color} onChange={e => change("background_color",e.target.value)} /></label></div></BaseAccordion>
       <div className="cs-field-row">
         <label>Planning budget (USD)<input type="number" min={1} max={1000} value={options.budget_usd} onChange={e => change("budget_usd",Number(e.target.value))} /></label>
-        <div><BaseSelect label="Generation mode" value={options.mode} onChange={value => change("mode",value)}
-          options={[{value:"production",label:"Production · paid providers"},{value:"demo",label:"Demo · test patterns and tone"}]} /></div>
+        <div><BaseSelect label="Generation mode" value={options.mode} onChange={mode => {
+          if (mode === options.mode) return;
+          const keepLibrary = options.library_plan_id || options.fallback_collection || editable?.plan.library_matches?.length;
+          updateOptions({ mode, use_library:mode === "production" || !!keepLibrary });
+        }} options={[{value:"production",label:"Production · paid providers"},{value:"demo",label:"Demo · no provider calls"}]} /></div>
       </div>
       <div className="cs-actions">
         <BaseButton type="button" className="btn primary" disabled={!canReview} onClick={() => void work(reviewProduction)}>
           {busy ? "Working…" : "Review production →"}
         </BaseButton>
-        <button type="button" className="btn secondary" disabled={!canReview || needsReview}
+        <button type="button" className="btn secondary" disabled={!canReview || needsReview || !!editable?.draftId}
           onClick={() => void work(async () => {await saveDraft();setNotice("Draft saved. No generation has started.");})}>Save draft</button>
       </div>
     </fieldset>
     <section className="cs-card cs-review" ref={reviewPanel}>
       <span className="cs-step">04 / REVIEW & GENERATE</span>
       <h2>The production plan</h2>
+      {useLibrary && options.library_plan_id && <div className="cs-shot-actions">
+        <span>Manual B-roll selections · {Object.keys(options.library_choices).length}</span>
+        <button className="cs-link" type="button" disabled={busy}
+          onClick={() => updateOptions({library_choices:{}, library_plan_id:null})}>Reset all to automatic</button>
+      </div>}
       {options.shot_edits.length > 0 && <div className="cs-shot-actions">
         <span>{options.shot_edits.length} {options.shot_edits.length === 1 ? "shot" : "shots"} with custom direction</span>
         <button className="cs-link" type="button" disabled={busy} onClick={clearShots}>Clear all shot edits</button>
@@ -499,6 +627,7 @@ export function ChannelStudio() {
       </div> : <>
         {showEstimate && <ReviewSummary review={editable.plan} />}
         <ShotPlanEditor key={editable.plan.plan_id} plan={editable.plan} edits={options.shot_edits} submitted={editable.submitted}
+          demo={options.mode === "demo"} library={useLibrary ? {items:catalog.items, choices:options.library_choices, choose:chooseAsset} : undefined}
           busy={busy} pending={needsReview} change={changeShots} work={work} />
         {review ? <>
           <p className="cs-muted">{review.timing_note}</p>
@@ -506,16 +635,16 @@ export function ChannelStudio() {
             <button className="btn secondary" type="button" disabled={busy} onClick={() => void work(async () => {await saveDraft();})}>
               Save reviewed draft
             </button>}
-          <fieldset disabled={busy} className="cs-approval" aria-label="Production approval">
-            <BaseCheckbox checked={approved} onChange={setApproved}>
+          <fieldset disabled={busy || !canApprove} className="cs-approval" aria-label="Production approval">
+            <BaseCheckbox checked={approved} onChange={checked => { if (canApprove && !busy) setApproved(checked); }}>
               {options.mode === "demo" ? "I approve this shot plan for a demo with no provider calls."
                 : "I approve this script, shot plan and the selected providers’ generation charges."}
             </BaseCheckbox>
-            <button type="button" className="btn primary cs-generate" disabled={busy || !approved || !review.ready}
+            <button type="button" className="btn primary cs-generate" disabled={busy || !approved || !canApprove}
               onClick={() => void work(generate)}>Approve &amp; generate video</button>
           </fieldset>
         </> : <div className="cs-shot-review">
-          <p role="status">Review changes to update estimates before saving or approving this plan.</p>
+          <p role="status">Review changes to update {useLibrary && "matches and "}estimates before saving or approving this plan.</p>
           <button className="btn primary" type="button" disabled={!canReview} onClick={() => void work(reviewProduction)}>Review changes</button>
         </div>}
       </>}
@@ -551,8 +680,14 @@ export function ChannelStudio() {
             <p className="cs-muted">{job.payload_json.stage || job.state}{active && " · You can leave this page while the API remains running."}</p>
           </>}
           {(job?.error || p.error) && <p className="cs-job-error">{job?.error || p.error}</p>}
-          {needsApproval && <UpdatedPlan key={job.id} projectId={p.id} busy={busy} work={work}
-            queued={async () => { await refresh(); setNotice("Updated plan queued with the existing narration."); }} />}
+          {(needsApproval || (hasShotPlan && p.state === "CREATED" && !job)) && <SavedPlan key={job?.id ?? p.id}
+            project={p} updated={!!needsApproval} busy={busy} work={work}
+            queued={async () => {
+              if (reviewed?.draftId === p.id) resetReview();
+              await refresh();
+              setNotice(!needsApproval ? "Saved draft queued." : p.production_json.use_library
+                ? "Updated plan queued." : "Updated plan queued with the existing narration.");
+            }} />}
           <div className="cs-actions">
             <BaseButton type="button" className="btn secondary" aria-expanded={rightsProjectId === p.id}
               onClick={() => setRightsProjectId(current => current === p.id ? null : p.id)}>Asset rights</BaseButton>
@@ -582,7 +717,8 @@ export function ChannelStudio() {
         </div>
         <video src={exportUrl(selected.id,"video")} controls />
         <DeliveryReport quality={detail?.renders[0]?.qc_json} />
-        <p className="cs-muted">{selected.production_json.mode === "demo" ? "Demo output with test media only." : "Review lip sync, captions and visual consistency before publishing."}</p>
+        <p className="cs-muted">{selected.production_json.mode === "demo" ? "Demo output with a test tone. No provider calls."
+          : "Review lip sync, captions and visual consistency before publishing."}</p>
         <a className="btn" href={exportUrl(selected.id,"video")} download>Download MP4</a>
       </div>
     </div>}

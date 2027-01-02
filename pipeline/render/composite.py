@@ -104,6 +104,7 @@ def compose_pip(
     width: int = 1920,
     height: int = 1080,
     fps: int = DELIVERY_FPS,
+    evidence: bool = False,
     position: str = "bottom_right",
     size: float = 0.28,
     margin: int = 40,
@@ -125,7 +126,7 @@ def compose_pip(
     }
     x, y = positions.get(position, positions["bottom_right"])
     filter_complex = (
-        f"[1:v]{source_filter(visual, width, height, fps)},tpad=stop_mode=clone:stop_duration={duration}[vis];"
+        f"[1:v]{source_filter(visual, width, height, fps, contain=evidence)},tpad=stop_mode=clone:stop_duration={duration}[vis];"
         f"[0:v]{source_filter(presenter, pip_w, pip_h, fps)},{_rounded_alpha(corner_radius)}[pres];"
         f"[vis]drawbox=x={x-shadow}:y={y-shadow}:w={pip_w+shadow*2}:h={pip_h+shadow*2}:color=black@0.35:t=fill[tmp0];"
         f"[tmp0]drawbox=x={x-border}:y={y-border}:w={pip_w+border*2}:h={pip_h+border*2}:color=white@0.75:t=fill[tmp1];"
@@ -185,6 +186,7 @@ def compose_presenter_scene(
             width=width,
             height=height,
             fps=fps,
+            evidence=layout.get("evidence") is True,
             position=str(layout.get("position", "bottom_right")),
             size=float(layout.get("size", 0.28)),
             margin=int(layout.get("margin", 40)),

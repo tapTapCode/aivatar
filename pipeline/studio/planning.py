@@ -49,6 +49,10 @@ class ProductionOptions(BaseModel):
     scene_direction_mode: Literal["manual", "assisted"] = "assisted"
     ugc_preset: Literal["standard", "creator_tutorial"] = "standard"
     asset_paths: list[str] = Field(default_factory=list, max_length=12)
+    use_library: bool = False
+    library_choices: dict[int, str] = Field(default_factory=dict, max_length=2400)
+    library_plan_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    fallback_collection: str | None = Field(default=None, max_length=120)
     broll_provider: Literal["default", "seedance_2_6", "kling_v3_4k"] = "default"
     mode: Literal["production", "demo"] = "production"
 
@@ -59,6 +63,17 @@ class ProductionOptions(BaseModel):
 
     @model_validator(mode="after")
     def validate_text(self):
+        if self.fallback_collection:
+            self.fallback_collection = self.fallback_collection.strip() or None
+        if self.use_library:
+            if self.asset_paths or self.director_version != 3 or self.scene_seconds > 6:
+                raise ValueError("Choose a 3–6 second shot plan without direct uploads to use the library.")
+            if self.library_choices and not self.library_plan_id:
+                raise ValueError("Review the shot plan before selecting a replacement.")
+            if any(not 1 <= n <= 2400 or not i.strip() or len(i) > 64 for n, i in self.library_choices.items()):
+                raise ValueError("Choose a valid shot number and library asset.")
+        elif self.library_choices or self.library_plan_id or self.fallback_collection:
+            raise ValueError("Enable the library to select assets or a fallback collection.")
         if self.shot_edits and (not self.edit_plan_id or self.director_version != 3):
             raise ValueError("Review the shot plan before editing it")
         if len({e.ordinal for e in self.shot_edits}) != len(self.shot_edits):
@@ -84,6 +99,9 @@ class ProductionOptions(BaseModel):
 
 
 def uncovered_visuals(options: ProductionOptions, scenes: list[dict]) -> list[dict]:
+    # The library is a closed set. A missing match is a blocker, never a provider order.
+    if options.use_library:
+        return []
     return [s for s in scenes if s["type"] != "PRESENTER"][len(options.asset_paths):]
 
 
@@ -174,7 +192,7 @@ def build_plan(options: ProductionOptions, duration: float | None = None, *,
         raise ValueError("Narration duration must be positive and at most two hours")
     duration = max(0.001, round(duration, 3))
     beats = segment_beats(options.script)
-    if rendering and options.shot_edits and options.review_duration:
+    if rendering and (options.shot_edits or options.library_choices) and options.review_duration:
         shots = shot_windows(options.script, beats, options.review_duration, options.scene_seconds)
         retime_reviewed(shots, options.script, duration, word_times)
     else:
@@ -265,6 +283,9 @@ def export_plan(options: ProductionOptions, plan: dict, scenes=None) -> dict:
     data.update(name=options.name, mode=options.mode, script=options.script, profiles=refs,
                 layout=options.layout, aspect_ratio=options.aspect_ratio, scene_seconds=options.scene_seconds,
                 narration_tone=options.narration_tone, audience=options.audience)
+    if options.use_library:
+        data.update(library_id=plan.get("library_id"), library_matches=plan.get("library_matches", []),
+                    fallback_collection=options.fallback_collection)
     if scenes is not None:
         # Source the final prompt and layout from the actual rendered scene records.
         data["scenes"] = [{

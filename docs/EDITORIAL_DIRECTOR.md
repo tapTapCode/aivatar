@@ -18,7 +18,7 @@ For example, a tutorial host might ask why important alerts get buried. The seco
 - With automatic layout, at least three shots and at least 25% host coverage, the planner reserves an introduction and a return when there is enough speech. It favors host interpretation for explanations and B-roll for evidence and examples. Explicit voiceover, host, split and inset layouts remain available.
 - Shot targets run from three to six seconds. A recording shorter than three seconds stays intact. The planner uses recorded word times when available and otherwise estimates timing proportionally. A pause can have a cutaway with no repeated narration. Scripts without spaces between words may need manual review.
 - Subject cues cover people, locations, wildlife, objects, tools, processes, documents, charts, interfaces, products and historical material. Framing accounts for 16:9, 9:16, 4:5 and 1:1. Check ambiguous subjects and abstract claims in the editor.
-- Source preferences guide the shot. Studio uses supplied assets in supporting-shot order and the configured provider for remaining visuals. Choosing an archive, graphic or screen recording does not acquire media, grant rights or verify facts. Check source material, sensitive claims, labels and numbers before publishing.
+- Source preferences guide the shot. With the [approved library](ASSET_LIBRARY.md), Studio proposes eligible assets for each supporting shot. In provider mode, Studio can generate supporting media. Direct demo uploads play in shot order. Choosing an archive, graphic or screen recording does not acquire media, grant rights or verify facts. Check source material, sensitive claims, labels and numbers before publishing.
 
 ## Check framing, motion and captions
 

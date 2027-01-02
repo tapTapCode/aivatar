@@ -19,6 +19,7 @@ from pipeline.presenter.service import generate_presenter_for_scene
 from pipeline.render.composite import compose_presenter_scene
 from pipeline.render.ffmpeg import run, ffprobe, sha256 as file_checksum, write_caption_segments
 from pipeline.studio.captions import shot_captions
+from pipeline.studio.library_flow import approved_visuals
 from pipeline.render.graph import concat_video, project_dirs
 from pipeline.render.media import delivery_qc, normalize_video, video_stream
 from pipeline.render.profile import (
@@ -116,7 +117,7 @@ def recorded_plan(options: ProductionOptions, master: Asset) -> dict:
     try:
         return build_plan(options, master.duration, word_times=words, rendering=True)
     except PlanChanged:
-        if not options.shot_edits or not options.review_duration:
+        if not (options.shot_edits or options.library_choices) or not options.review_duration:
             raise
         plan = recut_recording(options, master.duration, words)
         # plan_id deliberately ignores small timing changes for JSON editing.
@@ -160,6 +161,8 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
     master = latest_asset(db, project.id, "master_audio")
     limits = (job.payload_json or {}) if job is not None else {}
     approved_recut = limits.get("approved_recut_id")
+    # Reject a stale grant before paying for narration, including on retries.
+    approved_visuals(db, options, limits)
     if approved_recut and (not master or not Path(master.path).is_file()):
         raise ValueError("The approved recording is unavailable. Restore it before continuing.")
     if master and master.provider != provider:
@@ -175,6 +178,10 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
     plan = recorded_plan(options, master)
     if plan.get("recut_id") != approved_recut:
         raise PlanChanged("Recorded narration changed the edited shots. Review the updated plan before continuing.")
+    library = approved_visuals(db, options, limits, plan)
+    if options.use_library:
+        plan.update(library_id=limits["approved_library_id"],
+                    library_matches=limits["approved_library_matches"])
     if project.scenes and plan.get("plan_id"):
         check_saved_shots(project.scenes, plan)
     if not project.scenes:
@@ -219,7 +226,10 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
     # Reuses provider-source cache after an interruption. Demo cache is isolated from paid media.
     # Uploaded creator assets take priority; the provider fills only scenes without a supplied asset.
     visual_scenes = [scene for scene in project.scenes if scene.type != "PRESENTER"]
-    missing = {scene.id for scene in visual_scenes[len(options.asset_paths):]}
+    missing = {scene.id for scene in visual_scenes[len(options.asset_paths):]
+               if scene.ordinal not in library}
+    if options.use_library and missing:
+        raise PlanChanged("Each supporting shot needs an approved library visual.")
     if missing:
         generate_visual_assets(db, project, mock=demo, scene_ids=missing, retry_failed=retry_failed,
                                approved_broll_provider=options.broll_provider)
@@ -236,13 +246,18 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
         progress(f"Producing scene {index + 1}/{len(project.scenes)}", .45 + .38 * index / len(project.scenes))
         presenter = None
         visual_source = None
-        if scene.type != "PRESENTER" and uploaded_index < len(options.asset_paths):
+        item = library.get(scene.ordinal)
+        if item:
+            visual_source = Path(item["path"])
+        elif scene.type != "PRESENTER" and uploaded_index < len(options.asset_paths):
             visual_source = Path(options.asset_paths[uploaded_index])
             uploaded_index += 1
+        if visual_source:
             quality = source_quality(video_stream(ffprobe(visual_source)), width, height)
             if visual_source.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
                 quality["fps"] = None
-            sources.append({"name": visual_source.name, "scene": scene.ordinal, **quality})
+            sources.append({"name": item["title"] if item else visual_source.name,
+                            "scene": scene.ordinal, **quality})
         elif scene.type != "PRESENTER" and scene.id in visuals:
             visual = visuals[scene.id]
             visual_source = Path(visual.path)
@@ -257,15 +272,19 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
                                 **(result.get("source_quality") or {"state": "unknown"})})
         output = dirs["render"] / f"studio_scene_{scene.ordinal:04}.mp4"
         seconds = scene_duration(scene.start, scene.end)
+        # Preserve labels and page edges when fitting documents and diagrams.
+        evidence = bool(item and (item["source_type"] == "graphic" or "documents" in item["topics"]
+                                  or scene.layout_json["editorial"]["category"] in {"documents", "charts", "interfaces"}))
         with resource_limits.reserve("ffmpeg"):
             if presenter:
                 compose_presenter_scene(scene.type, presenter, visual_source, output, seconds,
-                    layout={**(scene.layout_json or {}), "preset": DELIVERY_PRESET, "background_color": options.background_color},
+                    layout={**(scene.layout_json or {}), **({"evidence": True} if evidence else {}),
+                            "preset": DELIVERY_PRESET, "background_color": options.background_color},
                     width=width, height=height, fps=DELIVERY_FPS)
             else:
                 if not visual_source:
                     raise ValueError(f"Missing visual for scene {scene.ordinal}")
-                normalize_video(visual_source, output, width, height, seconds)
+                normalize_video(visual_source, output, width, height, seconds, contain=evidence)
         scene.render_path = str(output)
         db.commit()
         clips.append(output)
@@ -295,6 +314,9 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
             ).values(state=JobState.COMPLETED.value, progress=1, finished_at=finished, heartbeat_at=finished))
             if updated.rowcount != 1:
                 raise RuntimeError("Studio render stopped before delivery.")
+        # The job update above has the SQLite writer lock. Check live approvals
+        # before publishing or charging, including revocations during composition.
+        approved_visuals(db, options, limits, plan)
         credits = settle_render(db, project.id, render_credits(actual_duration, demo))
         result = {"final": str(final), "duration": actual_duration, "mode": options.mode, "render_credits": credits}
         if job is not None:
@@ -308,12 +330,16 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
             width=width, height=height, fps=DELIVERY_FPS, qc_json={"mode": options.mode, "audio": True,
             "source_quality": _source_summary(sources), "delivery": delivery,
             "profiles": profile_refs, "layout": options.layout,
+            **({"library_id": plan["library_id"], "library_matches": plan["library_matches"]}
+               if options.use_library else {}),
             "captions": options.captions, "music": bool(options.music_path), "render_credits": credits,
             "timestamp_source": "provider timestamps when available, otherwise heuristic"}))
         db.flush()
         pending.replace(final)
         db.commit()
     except Exception:
+        if options.use_library:
+            pending.unlink(missing_ok=True)
         # The worker records failures separately from the staged debit.
         db.rollback()
         raise
