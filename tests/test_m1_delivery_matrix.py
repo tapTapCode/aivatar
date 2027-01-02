@@ -95,7 +95,9 @@ def test_mixed_studio_sources_keep_timing_and_report_original_quality(tmp_path, 
         channel = Channel(name="Mixed sources")
         db.add(channel)
         db.flush()
+        # These three hand-cut, one-second scenes predate the 3–6s Studio director.
         options = ProductionOptions(channel_id=channel.id, name="Mixed", script="A short story.",
+                                    director_version=1,
                                     resolution="720p", presenter_target=0, mode="demo",
                                     asset_paths=[str(still), str(low)], captions=False)
         project = Project(channel=channel, name=options.name, script=options.script,

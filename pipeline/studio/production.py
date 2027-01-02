@@ -1,7 +1,6 @@
 """One approved job: voice -> timed scenes -> media -> composition -> QC -> export."""
 import json
 from hashlib import sha256
-import math
 from pathlib import Path
 from sqlalchemy import select, update
 from pipeline.core.config import settings
@@ -9,7 +8,8 @@ from pipeline.core.enums import JobState
 from pipeline.core.services import generate_master_voice
 from pipeline.models.entities import Asset, Channel, Job, Scene, RenderHistory, CostEntry, now
 from pipeline.assets.broll import BROLL_PROVIDERS
-from pipeline.studio.planning import ProductionOptions, build_plan, broll_estimate, uncovered_visuals
+from pipeline.studio.planning import ProductionOptions, build_plan, export_plan
+from pipeline.studio.shot_budget import require_shot_budget
 from pipeline.studio.render_billing import render_credits, settle_render
 from pipeline.studio.profiles import project_avatar
 from pipeline.studio.authorization import authorization_errors
@@ -101,12 +101,38 @@ def _source_summary(sources: list[dict]) -> dict:
     return {"state": "unknown", "sources": sources}
 
 
+def recorded_plan(options: ProductionOptions, duration: float, audio_dir: Path) -> dict:
+    # Provider timing is more useful than estimated word spacing. A heuristic
+    # track has no extra evidence and should preserve the review boundaries.
+    timestamps = audio_dir / "timestamps.json"
+    track = json.loads(timestamps.read_text(encoding="utf-8")) if timestamps.is_file() else {}
+    words = track.get("words") if track.get("source", "").endswith("_provider") else None
+    return build_plan(options, duration, word_times=words, rendering=True)
+
+
+def check_saved_shots(scenes, plan: dict) -> None:
+    """Never resume another cut list against an already reviewed Studio plan."""
+    changed = "The stored shots differ from the reviewed plan. Save a new Studio draft."
+    if len(scenes) != len(plan["scenes"]):
+        raise ValueError(changed)
+    for scene, shot in zip(scenes, plan["scenes"], strict=True):
+        layout = scene.layout_json or {}
+        editorial = layout.get("editorial") or {}
+        if (scene.ordinal != shot["ordinal"] or scene.type != shot["type"]
+                or scene.start != shot["start"] or scene.end != shot["end"]
+                or layout.get("narration") != shot["narration"]
+                or editorial.get("beat_ids") != shot["beat_ids"]
+                or scene.visual_prompt != shot["visual_prompt"] or scene.motion != shot["motion"]):
+            raise ValueError(changed)
+
+
 def run_production(db, project, progress=lambda stage, fraction: None, *, job: Job | None = None,
                    retry_failed: bool = False):
     errors = authorization_errors(db, project)
     if errors:
         raise ValueError("; ".join(errors))
-    options = ProductionOptions(**project.production_json)
+    options = ProductionOptions.from_saved(project.production_json)
+    reviewed_duration = options.review_duration or project.expected_duration
     _automatic_music(options)
     demo = options.mode == "demo"
     dirs = project_dirs(settings.aivatar_workspace, project.id)
@@ -126,45 +152,42 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
         master = latest_asset(db, project.id, "master_audio")
     duration = master.duration
     progress("Planning scenes", .16)
-    plan = build_plan(options, duration)
+    plan = recorded_plan(options, duration, dirs["audio"])
+    if project.scenes and plan.get("plan_id"):
+        check_saved_shots(project.scenes, plan)
     if not project.scenes:
         for beat in plan["scenes"]:
+            layout = {**beat.get("layout_json", {}), "narration": beat["narration"]}
+            if "plan_id" in plan:
+                layout["editorial"] = {k: v for k, v in beat.items()
+                                       if k not in {"layout_json", "narration", "visual_prompt"}}
             db.add(Scene(project_id=project.id, ordinal=beat["ordinal"], start=beat["start"], end=beat["end"],
                          type=beat["type"], visual_prompt=beat["visual_prompt"], motion=beat["motion"],
                          asset_strategy="presenter_only" if beat["type"] == "PRESENTER" else
                                         (options.broll_provider if options.broll_provider in BROLL_PROVIDERS else "flux_motion"),
-                         layout_json={**beat.get("layout_json", {}), "narration": beat["narration"]}))
+                         layout_json=layout))
         project.presenter_actual = plan["presenter_seconds"] / duration
         project.state = "PLANNING"
         db.commit(); db.refresh(project)
-    profile_refs = {key: {"id": value["id"], "name": value["name"], "revision": value["revision"]}
-                    for key, value in options.profile_snapshot.items() if value}
-    # The exported plan is the actual persisted scene plan, including manual corrections.
-    (dirs["base"] / "production-plan.json").write_text(json.dumps({"name": project.name, "duration": duration,
-        "mode": options.mode, "script": project.script, "profiles": profile_refs, "layout": options.layout,
-        "narration_tone": options.narration_tone, "audience": options.audience,
-        "scenes": [{"ordinal": s.ordinal, "start": s.start, "end": s.end, "type": s.type,
-                    "visual_prompt": s.visual_prompt, "narration": (s.layout_json or {}).get("narration", "")}
-                   for s in project.scenes]}, indent=2), encoding="utf-8")
+    # Check the actual saved scene types, including manually corrected scenes,
+    # before either a presenter or a supporting visual can trigger a provider call.
+    limits = (job.payload_json or {}) if job is not None else {}
+    actual = [{"type": s.type, "start": s.start, "end": s.end} for s in project.scenes]
+    require_shot_budget(options, actual,
+                        approved_visual_count=limits.get("approved_visual_count"),
+                        approved_presenter_count=limits.get("approved_presenter_count"),
+                        approved_broll_estimate_usd=limits.get("approved_broll_estimate_usd"),
+                        expected_duration=reviewed_duration)
+    document = export_plan(options, plan, project.scenes)
+    profile_refs = document["profiles"]
+    (dirs["base"] / "production-plan.json").write_text(
+        json.dumps(document, indent=2, ensure_ascii=False), encoding="utf-8")
     progress("Preparing supporting visuals", .22)
     # Reuses provider-source cache after an interruption. Demo cache is isolated from paid media.
     # Uploaded creator assets take priority; the provider fills only scenes without a supplied asset.
     visual_scenes = [scene for scene in project.scenes if scene.type != "PRESENTER"]
     missing = {scene.id for scene in visual_scenes[len(options.asset_paths):]}
     if missing:
-        if not demo and options.broll_provider in BROLL_PROVIDERS:
-            # Imported narration or manual changes can alter the count after preflight.
-            actual = [{"type": s.type, "start": s.start, "end": s.end} for s in project.scenes]
-            presenter = sum(4 * math.ceil((s.end - s.start) / 60)
-                            for s in project.scenes if s.type != "FULL_VISUAL")
-            if broll_estimate(options, actual) + presenter > options.budget_usd:
-                raise ValueError("Replanned B-roll and presenter costs exceed the project budget.")
-            approved = (job.payload_json or {}).get("approved_visual_count") if job is not None else None
-            if approved is None:
-                # Direct calls and jobs saved before approval counts were recorded.
-                approved = len(uncovered_visuals(options, build_plan(options)["scenes"]))
-            if len(missing) > approved:
-                raise ValueError("Narration needs additional paid B-roll. Review the new plan or add more uploads.")
         generate_visual_assets(db, project, mock=demo, scene_ids=missing, retry_failed=retry_failed,
                                approved_broll_provider=options.broll_provider)
     visuals = {}

@@ -67,6 +67,9 @@ def _source_contract(scene: Scene, strategy: str, aspect_ratio: str, resolution:
             model = settings.fal_model
             width, height = FalFluxProvider.request_dimensions(width, height)
             parameters.update(steps=28, guidance_scale=2.5)
+            if (scene.layout_json or {}).get("editorial"):
+                # Legacy prompts receive an extra provider suffix.
+                parameters["editorial"] = True
         elif provider == FluxKleinProvider.name:
             model = settings.aivatar_flux_model
             width, height = FluxKleinProvider.request_dimensions(width, height)
@@ -287,7 +290,7 @@ def generate_visual_assets(db: Session, project: Project, *, mock: bool = True, 
                 else:
                     provider = MockImageProvider() if mock else image_provider(settings.aivatar_image_provider)
                     image_prompt = scene.visual_prompt
-                    if provider_name == "fal_flux":
+                    if provider_name == "fal_flux" and not (scene.layout_json or {}).get("editorial"):
                         image_prompt = (
                             f"{scene.visual_prompt}. Create a clean cinematic supporting visual with no words, "
                             "no letters, no numbers, no captions, no labels, no logos, no watermark, and no UI text. "

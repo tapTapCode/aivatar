@@ -134,11 +134,19 @@ class JobManager:
         self._submit(job_id)
         return job_id
 
-    def enqueue_studio_render(self, project_id: str, *, approved_visual_count: int | None = None) -> str:
-        """Queue an approved Channel Studio production run."""
-        job_id = self._create_job(project_id, "studio_render", {
+    def enqueue_studio_render(self, project_id: str, *, approved_visual_count: int | None = None,
+                              approved_presenter_count: int | None = None,
+                              approved_broll_estimate_usd: float | None = None) -> str:
+        """Pin approved limits before a worker can start, including zero-host jobs."""
+        if approved_visual_count is not None and approved_presenter_count is None:
+            approved_presenter_count = 0
+        payload = {
             "retry_failed": True, "approved_visual_count": approved_visual_count,
-        })
+            "approved_presenter_count": approved_presenter_count,
+        }
+        if approved_broll_estimate_usd is not None:
+            payload["approved_broll_estimate_usd"] = approved_broll_estimate_usd
+        job_id = self._create_job(project_id, "studio_render", payload)
         self._submit(job_id)
         return job_id
 
