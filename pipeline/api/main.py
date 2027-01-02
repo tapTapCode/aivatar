@@ -10,6 +10,7 @@ from pipeline.core.diagnostics import diagnostics
 from pipeline.core.services import create_plan, generate_master_voice
 from pipeline.assets.service import plan_visual_assets
 from pipeline.providers.seedance import SeedanceProvider
+from pipeline.providers.kling import KlingProvider
 from pipeline.models.entities import Channel, Avatar, Project, Scene, Job, CostEntry, RenderHistory, AssetCacheEntry, ProductionRun
 from pipeline.models.schemas import ChannelCreate, AvatarCreate, ProjectCreate, SceneUpdate, VoiceGenerateRequest, PresenterGenerateRequest, PresenterBatchRequest, ScenePreviewRequest, VisualPlanRequest, AssetGenerateRequest, ProjectLockRequest, ProjectUnlockRequest, CleanupRequest, CachePruneRequest
 from pipeline.queue.manager import job_manager
@@ -66,6 +67,8 @@ def providers():
           {"id":"ltx_2_3","status":"configured" if settings.runpod_api_key and settings.runpod_ltx_endpoint_id and settings.r2_account_id else "configuration_required","model_family":settings.aivatar_ltx_model,"checkpoint":settings.aivatar_ltx_checkpoint},
           {"id": SeedanceProvider.name, "status": "configured" if settings.higgsfield_api_key else "configuration_required",
            "model_family": SeedanceProvider.model, "role": "broll"},
+          {"id": KlingProvider.name, "status": "configured" if settings.fal_api_key else "configuration_required",
+           "model_family": KlingProvider.model, "role": "broll"},
           {"id":"mock_video","status":"ready"},
       ],
     }
@@ -85,6 +88,10 @@ def infrastructure():
             "broll_model": SeedanceProvider.model,
             "api_base_url": settings.higgsfield_api_base_url,
             "selected_presenter_provider": settings.aivatar_presenter_provider,
+        },
+        "fal": {
+            "configured": bool(settings.fal_api_key),
+            "broll_model": KlingProvider.model,
         },
         "runpod": {
             "configured": bool(settings.runpod_api_key),

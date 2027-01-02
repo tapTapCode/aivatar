@@ -40,3 +40,5 @@ python -m pytest -q tests/test_providers.py tests/test_presenter_phase3.py tests
 ```
 
 The [six-second mock render](tests/test_mock_render.py) checks for a 1920 × 1080 export with AAC audio. If media tests are skipped, check that both FFmpeg tools are available. The provider tests use simulated responses and do not make paid generation requests.
+
+For native 1440p verification and optional Kling V3 4K B-roll, see the [delivery checks](docs/native-delivery.md).
