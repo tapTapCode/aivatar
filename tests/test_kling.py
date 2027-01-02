@@ -172,3 +172,25 @@ def test_kling_checks_displayed_geometry(tmp_path, monkeypatch, aspect, changes,
     else:
         with pytest.raises(ValueError, match="4K"):
             KlingProvider._validate(tmp_path / "clip.mp4", sizing)
+
+
+@pytest.mark.parametrize(("seconds", "frames", "valid"), [
+    ("5.041667", 121, True),  # A live Kling 5s request returned 121 frames at 24 fps.
+    ("4.958333", 119, True),
+    ("5.041668", 121, False),
+    ("5.083333", 122, False),
+    ("4.916667", 118, False),
+])
+def test_kling_allows_one_frame_with_ffprobe_rounding(tmp_path, monkeypatch, seconds, frames, valid):
+    from types import SimpleNamespace
+
+    stream = {"codec_type": "video", "width": 3840, "height": 2160, "codec_name": "h264",
+              "avg_frame_rate": "24/1", "duration": seconds}
+    monkeypatch.setattr("pipeline.providers.kling.ffprobe", lambda _: {"streams": [stream]})
+    monkeypatch.setattr("pipeline.providers.kling.run", lambda _: SimpleNamespace(stdout=f"frame={frames}\n"))
+    sizing = KlingProvider.parameters("16:9", "1440p", 5)
+    if valid:
+        KlingProvider._validate(tmp_path / "clip.mp4", sizing)
+    else:
+        with pytest.raises(ValueError, match="4K"):
+            KlingProvider._validate(tmp_path / "clip.mp4", sizing)

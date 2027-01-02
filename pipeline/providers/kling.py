@@ -92,7 +92,10 @@ class KlingProvider(VideoProvider):
         if (stream.get("codec_name") not in {"h264", "hevc", "av1"}
                 or stream.get("sample_aspect_ratio") not in (None, "N/A", "0:1", "1:1")
                 or rotation % 90 or width < target_w or height < target_h or aspect_error > 2
-                or not math.isfinite(fps) or fps < 1 or not math.isfinite(seconds) or abs(seconds - duration) > 1 / fps):
+                or not math.isfinite(fps) or fps < 1 or not math.isfinite(seconds)
+                # ffprobe prints seconds to six decimals. One extra frame at 24 fps
+                # is reported as 0.041667 s, up to half a microsecond above 1/fps.
+                or abs(seconds - duration) > 1 / fps + 0.5e-6):
             raise ValueError("Kling returned a video outside the requested 4K frame or duration.")
         # A complete MP4 header alone does not prove all the frames arrived.
         decode = run(["ffmpeg", "-v", "error", "-xerror", "-i", str(clip), "-map", "0:v:0",
