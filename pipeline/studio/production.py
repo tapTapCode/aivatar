@@ -152,7 +152,7 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
             if approved is None:
                 # Direct calls and jobs saved before approval counts were recorded.
                 approved = len(uncovered_visuals(options, build_plan(options)["scenes"]))
-            if options.asset_paths and len(missing) > approved:
+            if len(missing) > approved:
                 raise ValueError("Narration needs additional paid B-roll. Review the new plan or add more uploads.")
         generate_visual_assets(db, project, mock=demo, scene_ids=missing, retry_failed=retry_failed,
                                approved_broll_provider=options.broll_provider)

@@ -1,5 +1,6 @@
 """Studio routing, spend guards and cache evidence for the opt-in Kling provider."""
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
@@ -11,7 +12,7 @@ from pipeline.providers.base import ProviderResult
 from pipeline.providers.kling import KlingProvider
 from pipeline.render.ffmpeg import run
 from pipeline.storage.db import Base
-from pipeline.studio.api import preflight, save_production
+from pipeline.studio.api import Approval, generate, preflight, save_production
 from pipeline.studio.planning import ProductionOptions, build_plan
 from pipeline.studio.production import run_production
 
@@ -91,19 +92,21 @@ def test_narration_budget_checked_before_generation(studio, monkeypatch):
         run_production(db, db.get(Project, saved["project"]["id"]))
 
 
-def test_upload_coverage_cannot_silently_turn_into_paid_generation(studio, monkeypatch):
+@pytest.mark.parametrize("uploads", [True, False])
+def test_replanned_shots_cannot_exceed_approved_count(studio, monkeypatch, uploads):
     db, options = studio
-    options.asset_paths = [options.narration_path]
+    options.asset_paths = [options.narration_path] if uploads else []
     options.scene_seconds = 5
     options.budget_usd = 10
     saved = save_production(options, db)
-    assert saved["review"]["uncovered_visual_count"] == 0
+    approved = saved["review"]["uncovered_visual_count"]
+    assert approved == (0 if uploads else 1)
     run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=10", options.narration_path])
     review = preflight(options, db)
-    assert review["duration"] == 10 and review["uncovered_visual_count"] == 1
-    assert review["kling_estimate_usd"] == 2.10
+    assert review["duration"] == 10 and review["uncovered_visual_count"] == approved + 1
+    assert review["kling_estimate_usd"] == 2.10 * (approved + 1)
     monkeypatch.setattr(KlingProvider, "generate", lambda *a, **k: pytest.fail("paid call"))
-    job = Job(kind="studio_render", payload_json={"approved_visual_count": 0})
+    job = Job(kind="studio_render", payload_json={"approved_visual_count": approved})
     with pytest.raises(ValueError, match="additional paid B-roll"):
         run_production(db, db.get(Project, saved["project"]["id"]), job=job)
 
@@ -159,3 +162,31 @@ def test_studio_preserves_kling_receipt_and_cache(studio, monkeypatch):
     assert cached["source_quality"]["request_id"] == "offline-kling"
     costs = {c.provider: c.estimated_cost_usd for c in db.scalars(select(CostEntry))}
     assert costs[KlingProvider.name] == 1.26 and costs["asset_cache"] == 0
+
+
+@pytest.mark.parametrize("save_after_change", [False, True])
+def test_queue_rejects_more_paid_shots_than_reviewed(studio, monkeypatch, save_after_change):
+    from pipeline.queue.manager import job_manager
+
+    db, options = studio
+    options.asset_paths = [options.narration_path]
+    options.scene_seconds = 5
+    options.budget_usd = 10
+    reviewed = preflight(options, db)
+    assert reviewed["uncovered_visual_count"] == 0
+    if not save_after_change:
+        saved = save_production(options, db)
+    run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=10", options.narration_path])
+    if save_after_change:
+        saved = save_production(options, db)
+    queued = []
+    monkeypatch.setattr(job_manager, "enqueue_studio_render",
+                        lambda project_id, approved_visual_count: queued.append(approved_visual_count))
+    project_id = saved["project"]["id"]
+    # Test a legacy client using a saved draft and a client saving at approval time.
+    approval = Approval(approved=True, reviewed_visual_count=0 if save_after_change else None)
+    with pytest.raises(HTTPException, match="additional paid B-roll") as error:
+        generate(project_id, approval, db)
+    assert error.value.status_code == 409 and queued == []
+    generate(project_id, Approval(approved=True, reviewed_visual_count=1), db)
+    assert queued == [1]

@@ -165,6 +165,7 @@ def save_production(options: ProductionOptions, db: Session = Depends(get_db)):
 
 class Approval(BaseModel):
     approved: bool
+    reviewed_visual_count: int | None = Field(default=None, ge=0)
 
 
 @router.post("/productions/{project_id}/generate")
@@ -181,10 +182,21 @@ def generate(project_id: str, approval: Approval, db: Session = Depends(get_db))
             return {"job_id": active.id, "state": active.state, "reused": True}
         if p.state == "COMPLETED":
             raise HTTPException(409, "This production is complete. Save a new draft to create another version.")
-        review = preflight(ProductionOptions(**p.production_json), db)
+        options = ProductionOptions(**p.production_json)
+        review = preflight(options, db)
         if review["blockers"]:
             raise HTTPException(409, "; ".join(review["blockers"]))
-        job_id = job_manager.enqueue_studio_render(p.id, approved_visual_count=review["uncovered_visual_count"])
+        count = review["uncovered_visual_count"]
+        if options.mode == "production" and options.broll_provider in BROLL_PROVIDERS:
+            # Narration can change between the displayed plan, saving the draft and queueing.
+            reviewed = approval.reviewed_visual_count
+            if reviewed is None:
+                # Older clients approved the plan saved with the draft.
+                saved = build_plan(options, p.expected_duration)
+                reviewed = len(uncovered_visuals(options, saved["scenes"]))
+            if count > reviewed:
+                raise HTTPException(409, "Narration needs additional paid B-roll. Review the updated plan first.")
+        job_id = job_manager.enqueue_studio_render(p.id, approved_visual_count=count)
         return {"job_id": job_id, "state": "QUEUED", "reused": False}
 
 
