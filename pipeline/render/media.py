@@ -24,20 +24,42 @@ def _is_still(info: dict) -> bool:
     return format_name.startswith("image2") or format_name.endswith("_pipe")
 
 
-def _filter(info: dict, width: int, height: int, fps: int, *, contain: bool = False) -> str:
+def _rapid_motion(source: Path, duration: float) -> bool:
+    """Select one cadence for the whole shot so we never switch mid-stroke."""
+    # Check at most one Studio shot. Count pixels whose luma moves by >32/255
+    # between successive exposures. Two consecutive changes covering >=2% of
+    # the frame catch fast contours but ignore an isolated scene cut.
+    graph = ("scale=320:180:flags=area,format=yuv420p,tblend=all_mode=difference,"
+             "lut=y='if(gt(val,32),255,0)',signalstats,"
+             "metadata=mode=print:key=lavfi.signalstats.YAVG:file=-")
+    scan = run(["ffmpeg", "-nostdin", "-v", "error", "-t", str(min(6.0, duration)),
+                "-i", str(source), "-map", "0:V:0", "-an", "-vf", graph, "-f", "null", "-"])
+    previous = False
+    for line in scan.stdout.splitlines():
+        if line.startswith("lavfi.signalstats.YAVG="):
+            changed = float(line.split("=", 1)[1]) >= 255 * .02
+            if changed and previous:
+                return True
+            previous = changed
+    return False
+
+
+def _filter(source: Path, info: dict, width: int, height: int, fps: int, *,
+            contain: bool = False, duration: float = 6.0) -> str:
     stream = video_stream(info)
     source_fps = 0 if _is_still(info) else fps_from_stream(stream)
     filters = ["setpts=PTS-STARTPTS"]
     if stream.get("sample_aspect_ratio") not in (None, "N/A", "0:1", "1:1"):
         filters.append("scale=trunc(iw*sar/2)*2:ih:flags=lanczos,setsar=1")
-    filters.append(conform_filter(width, height, source_fps, fps, contain=contain))
+    preserve = 0 < source_fps < fps and _rapid_motion(source, duration)
+    filters.append(conform_filter(width, height, source_fps, fps, contain=contain, preserve_frames=preserve))
     filters.append(f"settb=1/{DELIVERY_TIMESCALE}")
     return ",".join(filters)
 
 
 def source_filter(source: Path, width: int, height: int, fps: int = DELIVERY_FPS, *,
                   contain: bool = False) -> str:
-    return _filter(ffprobe(source), width, height, fps, contain=contain)
+    return _filter(source, ffprobe(source), width, height, fps, contain=contain)
 
 
 def _matches(stream: dict, width: int, height: int, fps: int) -> bool:
@@ -88,7 +110,7 @@ def normalize_video(source: Path, output: Path, width: int, height: int, duratio
     if copy:
         command += ["-c:v", "copy"]
     else:
-        filters = _filter(info, width, height, fps) + ",tpad=stop_mode=clone:stop=-1"
+        filters = _filter(source, info, width, height, fps, duration=duration) + ",tpad=stop_mode=clone:stop=-1"
         command += ["-vf", filters, "-frames:v", str(frames), "-r", str(fps),
                     "-c:v", DELIVERY_ENCODER, "-crf", str(DELIVERY_CRF), "-preset", preset,
                     "-pix_fmt", DELIVERY_PIXEL_FORMAT]

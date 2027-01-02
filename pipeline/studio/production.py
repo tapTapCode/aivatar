@@ -17,7 +17,8 @@ from pipeline.studio.authorization import authorization_errors
 from pipeline.assets.service import generate_visual_assets
 from pipeline.presenter.service import generate_presenter_for_scene
 from pipeline.render.composite import compose_presenter_scene
-from pipeline.render.ffmpeg import run, ffprobe
+from pipeline.render.ffmpeg import run, ffprobe, sha256 as file_checksum, write_caption_segments
+from pipeline.studio.captions import shot_captions
 from pipeline.render.graph import concat_video, project_dirs
 from pipeline.render.media import delivery_qc, normalize_video, video_stream
 from pipeline.render.profile import (
@@ -102,12 +103,16 @@ def _source_summary(sources: list[dict]) -> dict:
     return {"state": "unknown", "sources": sources}
 
 
-def recorded_plan(options: ProductionOptions, master: Asset) -> dict:
+def _recorded_words(master: Asset) -> list[dict] | None:
     # Provider timing is more useful than estimated word spacing. A heuristic
     # track has no extra evidence and should preserve the review boundaries.
     timestamps = Path(master.path).parent / "timestamps.json"
     track = json.loads(timestamps.read_text(encoding="utf-8")) if timestamps.is_file() else {}
-    words = track.get("words") if track.get("source", "").endswith("_provider") else None
+    return track.get("words") if track.get("source", "").endswith("_provider") else None
+
+
+def recorded_plan(options: ProductionOptions, master: Asset) -> dict:
+    words = _recorded_words(master)
     try:
         return build_plan(options, master.duration, word_times=words, rendering=True)
     except PlanChanged:
@@ -194,6 +199,18 @@ def run_production(db, project, progress=lambda stage, fraction: None, *, job: J
                         approved_presenter_count=limits.get("approved_presenter_count"),
                         approved_broll_estimate_usd=limits.get("approved_broll_estimate_usd"),
                         expected_duration=reviewed_duration)
+    if plan.get("plan_id"):
+        # Replace the initial whole-script estimate for both downloads and burn-in.
+        segments = shot_captions(options.script, plan, _recorded_words(master))
+        srt = dirs["captions"] / "captions.srt"
+        vtt = dirs["captions"] / "captions.vtt"
+        write_caption_segments(segments, srt, vtt)
+        captions = latest_asset(db, project.id, "captions")
+        if captions:
+            captions.checksum = file_checksum(srt)
+            captions.metadata_json = {**(captions.metadata_json or {}), "segments": len(segments),
+                                      "vtt_path": str(vtt), "shot_aligned": True}
+            db.commit()
     document = export_plan(options, plan, project.scenes)
     profile_refs = document["profiles"]
     (dirs["base"] / "production-plan.json").write_text(
