@@ -16,7 +16,7 @@ def _spoken_form(word: str) -> str:
     return token.strip(_PUNCTUATION) or token
 
 
-def _word_spans(
+def word_spans(
     words: list[str], duration: float, word_times: list[dict] | None,
 ) -> tuple[list[float], list[float], bool]:
     """Trust a complete, aligned timestamp track or estimate the entire track."""
@@ -108,7 +108,7 @@ def shot_windows(
     if not beat_ends or beat_ends[-1] != len(words):
         raise ValueError("Beats must cover the entire non-empty script")
 
-    starts, ends, _ = _word_spans(words, duration, word_times)
+    starts, ends, _ = word_spans(words, duration, word_times)
     shots = []
     start, first = 0.0, 0
     for end, last in _cuts(words, set(beat_ends), starts, ends, duration, target):
@@ -140,7 +140,7 @@ def retime_reviewed(shots: list[dict], script: str, duration: float,
     count = len(shots)
     if duration > count * _MAX_SECONDS or (count > 1 and duration < count * _MIN_SECONDS):
         raise PlanChanged("Recorded speech needs a different number of shots. Review the recorded narration again.")
-    starts, ends, aligned = _word_spans(script.split(), duration, word_times)
+    starts, ends, aligned = word_spans(script.split(), duration, word_times)
     scale = duration / shots[-1]["end"]
     previous = 0.0
     for i, shot in enumerate(shots):

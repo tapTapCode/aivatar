@@ -63,7 +63,7 @@ def scene_duration(start: float, end: float) -> float:
 
 
 def conform_filter(width: int, height: int, source_fps: float = 0.0, fps: int = DELIVERY_FPS, *,
-                   contain: bool = False) -> str:
+                   contain: bool = False, preserve_frames: bool = False) -> str:
     """Conform motion and display SAR. Fit evidence without cropping its edges."""
     if contain:
         filters = [
@@ -75,13 +75,13 @@ def conform_filter(width: int, height: int, source_fps: float = 0.0, fps: int = 
             f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos",
             f"crop={width}:{height}",
         ]
-    # Native 24/25 fps model output receives optical-flow interpolation.  Do not
-    # interpolate clips that are already at the delivery frame rate.
-    if 0 < source_fps < fps:
+    # Keep original exposures on shots with rapid motion or occlusion. Optical
+    # flow can invent a second edge in these cases, especially on moving limbs.
+    if 0 < source_fps < fps and not preserve_frames:
         # Interpolate at source size and pad the look-ahead window at EOF.
         filters[0:0] = ["tpad=stop_mode=clone:stop=2",
                         f"minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"]
     else:
-        filters.append(f"fps={fps}")
+        filters.append(f"fps={fps}:round=near")
     filters.append(f"setsar={DELIVERY_SAMPLE_ASPECT_RATIO}")
     return ",".join(filters)

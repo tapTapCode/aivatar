@@ -246,9 +246,16 @@ def direct_shot(narration: str, *, context: str, beat_kind: str, role: str,
         coverage = _WATERSIDE
     if not concrete and beat_kind in {"claim", "explanation", "evidence"}:
         coverage = _CONCEPT
+    framing = _FRAMING[aspect_ratio]
     if role == "demonstrate":
         source, setting, action, show = coverage.source, coverage.setting, coverage.action, coverage.show
         camera, motion = coverage.shots[(ordinal - 1) % len(coverage.shots)]
+        if category == "wildlife" and re.search(r"\b(?:flippers|wings)\b", subject, re.I):
+            # A side profile hides the far limb during a stroke. Override off-centre
+            # composition for paired motion, including narrow portrait deliveries.
+            camera, motion = "Head-on, eye-level wide shot, looking straight at the animal", "static"
+            framing = "Center the entire animal, leaving clear space beyond both fully extended tips."
+            show = "Keep both sides of the movement visible together from start to finish."
         if source in {"stock", "generated"} and (place := _PLACE.search(subject)):
             setting = f"Frame the scene {place[0]}. {setting}"
     else:
@@ -259,7 +266,7 @@ def direct_shot(narration: str, *, context: str, beat_kind: str, role: str,
     return {
         "intent": _INTENT[beat_kind], "subject": subject, "category": category,
         "setting": setting, "action": action, "camera": camera, "motion": motion,
-        "framing": f"{aspect_ratio} frame. {_FRAMING[aspect_ratio]} Leave the caption area clear.",
+        "framing": f"{aspect_ratio} frame. {framing} Leave the caption area clear.",
         "source_preference": source, "must_show": show,
         "must_avoid": default_exclusions(source),
         "factual_accuracy": f"{coverage.accuracy} Never invent quotations, figures or historical sources.",

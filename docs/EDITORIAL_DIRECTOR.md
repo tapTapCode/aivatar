@@ -20,6 +20,14 @@ For example, a tutorial host might ask why important alerts get buried. The seco
 - Subject cues cover people, locations, wildlife, objects, tools, processes, documents, charts, interfaces, products and historical material. Framing accounts for 16:9, 9:16, 4:5 and 1:1. Check ambiguous subjects and abstract claims in the editor.
 - Source preferences guide the shot. Studio uses supplied assets in supporting-shot order and the configured provider for remaining visuals. Choosing an archive, graphic or screen recording does not acquire media, grant rights or verify facts. Check source material, sensitive claims, labels and numbers before publishing.
 
+## Check framing, motion and captions
+
+For wildlife shots that describe wings or flippers, the director requests a centered head-on view with room for both tips. Check the full stroke on the generated footage. If the animal turns or leaves the frame, adjust the shot and review the replacement.
+
+Studio checks the first six seconds of lower-frame-rate video for rapid changes. When enough of the picture changes on consecutive frames, Studio repeats original frames as needed to reach 30 fps. This protects fast edges from optical-flow artifacts, though movement can look less smooth. Slower footage still uses optical flow.
+
+Studio fits captions to each reviewed shot after it times the recording. It uses aligned provider word times when available and estimates spacing within each shot otherwise. Silent cutaways get no text. The burned-in captions and both subtitle downloads use the same cues.
+
 ## Exchange edits as JSON
 
 Use **Download JSON** in the editor and keep an original copy. Edit only the direction fields in `scenes`. **Import JSON** replaces pending direction edits for a matching plan. Both the editor download and the saved production export use `aivatar.shot-plan.v1`. The latter also includes project information and, after rendering, recorded timings.
